@@ -135,15 +135,6 @@ npm run build
 
 ---
 
-## Deploying to Vercel & Public Sign-In
-
-This repository includes `vercel.json` and `api/index.ts` for zero-config deployment:
-
-1. Push your repository to GitHub.
-2. Import the project in **Vercel** (`vite` framework preset, output directory `dist`).
-3. Add environment variables (`GEMINI_API_KEY`, `API_KEY_SECRET_SALT`, etc.) in Vercel Project Settings.
-4. Add your deployment domain (e.g. `nerve-tz8t.vercel.app`) to **Firebase Console → Authentication → Settings → Authorized domains** for GitHub and Google OAuth popups.
-5. To allow general public Google sign-in without manually adding test users, publish your OAuth consent screen to **In production** in **Google Cloud Console → Google Auth Platform → Audience** (using standard sign-in scopes; no `nervep2p@gmail.com` Firebase user entry is required).
 
 ---
 
