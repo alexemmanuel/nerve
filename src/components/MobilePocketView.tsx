@@ -35,16 +35,18 @@ export const MobilePocketView: React.FC<MobilePocketViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           command: 'npm test',
-          repo: 'acme-cloud/edge-router',
-          branch: 'fix/mobile-stream-guard',
+          repo: 'workspace',
+          branch: 'main',
           patchApplied: true,
         }),
       });
       const data = await res.json();
-      setTestOutput(data.output || '✓ 6 tests passed in container (48ms)');
+      setTestOutput(data.output || data.message || `Command exited with code ${data.exitCode ?? 0}`);
       setStep(3);
-    } catch {
-      setTestOutput('✓ 6/6 tests passed in cloud Codespace (48ms)');
+    } catch (err: any) {
+      setTestOutput(
+        `Error: Live execution backend unreachable (${err?.message || 'network error'}).`
+      );
       setStep(3);
     } finally {
       setIsRunningTests(false);
@@ -129,7 +131,7 @@ export const MobilePocketView: React.FC<MobilePocketViewProps> = ({
                     Core System Maintainer · Nerve Peer
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
-                    acme-cloud/edge-router
+                    workspace/main
                   </div>
                 </div>
               </div>
@@ -155,7 +157,7 @@ export const MobilePocketView: React.FC<MobilePocketViewProps> = ({
                     <Bug className="w-3.5 h-3.5" />
                     <span>INC-4821</span>
                   </span>
-                  <span className="text-slate-500 dark:text-slate-400 text-[11px]">stream-handler.ts:142</span>
+                  <span className="text-slate-500 dark:text-slate-400 text-[11px]">src/handler.ts:142</span>
                 </div>
                 <p className="text-xs font-medium text-slate-900 dark:text-slate-100 leading-snug">
                   Stream crashes when mobile client disconnects mid-chunk during SSR flush.
@@ -198,12 +200,11 @@ export const MobilePocketView: React.FC<MobilePocketViewProps> = ({
                   <div className="flex items-center justify-between">
                     <div className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
                       <CheckCircle2 className="w-4 h-4 text-emerald-500" />
-                      <span>Codespace Tests Verified</span>
+                      <span>Workspace Command Result</span>
                     </div>
-                    <span className="text-[11px] text-slate-500 font-mono">48ms</span>
                   </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400 font-mono">
-                    vitest: 6/6 tests passed in container cs-edge-router-491a
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400 font-mono whitespace-pre-wrap">
+                    {testOutput || 'Run test command above to view live output.'}
                   </p>
                 </div>
               )}
@@ -213,10 +214,10 @@ export const MobilePocketView: React.FC<MobilePocketViewProps> = ({
                 <div className="p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700/50 text-center space-y-1">
                   <div className="text-xs font-bold text-emerald-700 dark:text-emerald-300 flex items-center justify-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4 text-emerald-500" />
-                    <span>Pull Request #419 Merged</span>
+                    <span>Pull Request Dispatched</span>
                   </div>
                   <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                    Deployed to edge fleet · INC-4821 resolved
+                    Synced with repository · INC-4821 updated
                   </div>
                 </div>
               )}
@@ -280,36 +281,35 @@ export const MobilePocketView: React.FC<MobilePocketViewProps> = ({
                 <span>Cloud Codespace Continuity Stream</span>
               </h2>
               <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                cs-edge-router-491a
+                live-runner
               </span>
             </div>
 
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              When an engineer initiates actions on mobile, Nerve maintains complete cloud state continuity across the backend container:
+              When an engineer initiates actions on mobile, Nerve forwards commands directly to the live backend execution runner:
             </p>
 
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 p-3.5 font-mono text-xs text-slate-800 dark:text-slate-300 space-y-1.5 min-h-[160px] overflow-x-auto">
-              <div className="text-slate-500 dark:text-slate-400">Remote container live session output:</div>
-              <div>codespace@edge-router:~$ git status</div>
-              <div className="text-emerald-700 dark:text-emerald-400">On branch main · working tree clean</div>
+              <div className="text-slate-500 dark:text-slate-400">Remote execution session output:</div>
+              <div>codespace@workspace:~$ git status</div>
               {step >= 2 && (
                 <>
-                  <div className="text-blue-700 dark:text-blue-400">$ nerve shark-patch apply stream-handler.ts:142</div>
-                  <div className="text-slate-600 dark:text-slate-400">+4 lines inserted with stream guard</div>
+                  <div className="text-blue-700 dark:text-blue-400">$ nerve shark-patch apply src/handler.ts:142</div>
+                  <div className="text-slate-600 dark:text-slate-400">Patch prepared for src/handler.ts:142</div>
                 </>
               )}
               {step >= 3 && (
                 <>
-                  <div className="text-amber-700 dark:text-amber-400">$ vitest run src/proxy/stream-handler.test.ts</div>
-                  <div className="text-emerald-700 dark:text-emerald-300">
-                    {testOutput ? testOutput.split('\n')[0] : '✓ 6 tests passed (48ms) · 0 regressions'}
+                  <div className="text-amber-700 dark:text-amber-400">$ npm test</div>
+                  <div className="text-emerald-700 dark:text-emerald-300 whitespace-pre-wrap">
+                    {testOutput ? testOutput.split('\n')[0] : 'Awaiting live test output...'}
                   </div>
                 </>
               )}
               {step >= 4 && (
                 <>
-                  <div className="text-blue-700 dark:text-blue-400">$ gh pr create --title "fix(proxy): guard L142" --merge</div>
-                  <div className="text-emerald-700 dark:text-emerald-400">✓ Pull Request #419 merged into main (c91d4b0)</div>
+                  <div className="text-blue-700 dark:text-blue-400">$ gh pr merge</div>
+                  <div className="text-emerald-700 dark:text-emerald-400">Pull request dispatched to repository workflow</div>
                 </>
               )}
             </div>

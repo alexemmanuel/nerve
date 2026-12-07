@@ -21,7 +21,10 @@ import {
   X,
   Square,
 } from 'lucide-react';
-import { IncidentWorkflowReport } from '../data/incidentReports';
+import {
+  IncidentWorkflowReport,
+  isIncidentResolvedStatus,
+} from '../data/incidentReports';
 
 export interface DiffLine {
   type: 'add' | 'delete' | 'context' | 'hunk';
@@ -176,8 +179,10 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
   const [activeCommentLineKey, setActiveCommentLineKey] = useState<string | null>(null);
   const [commentInput, setCommentInput] = useState<string>('');
 
-  const isMerged = report.status.includes('Merged');
+  const isMerged = isIncidentResolvedStatus(report.status);
   const isTestingFix = report.status === 'Testing Fix';
+  const isNonRepoIssue =
+    report.issueType === 'app_endpoint' || report.issueType === 'security_audit';
 
   const defaultFilename = report.implementedFix?.file || report.filePath || 'src/core/patch.ts';
   const rawDiff = report.implementedFix?.diff || '';
@@ -272,7 +277,7 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="inline-flex items-center gap-1 font-mono font-semibold text-purple-700 dark:text-purple-400">
                 <GitPullRequest className="w-3.5 h-3.5" />
-                <span>PR #{prNumber}</span>
+                <span>{isNonRepoIssue ? `Mitigation #${prNumber}` : `PR #${prNumber}`}</span>
               </span>
               <span className="text-[#656d76] dark:text-[#8b949e]" aria-hidden="true">·</span>
               <span
@@ -287,7 +292,7 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
                 {isMerged ? (
                   <>
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Merged</span>
+                    <span>{isNonRepoIssue ? 'Mitigated & Verified' : 'Merged'}</span>
                   </>
                 ) : (
                   <>
@@ -306,14 +311,14 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
               {report.summary}
             </h1>
 
-            {/* Branch info & Author */}
+            {/* Branch / Target info & Author */}
             <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono text-[#656d76] dark:text-[#8b949e]">
               <span className="px-1.5 py-0.5 rounded bg-[#f6f8fa] dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] border border-[#d0d7de] dark:border-[#30363d]">
                 {prBranch}
               </span>
-              <span>into</span>
+              <span>{isNonRepoIssue ? 'for' : 'into'}</span>
               <span className="px-1.5 py-0.5 rounded bg-[#f6f8fa] dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] border border-[#d0d7de] dark:border-[#30363d] font-semibold">
-                {report.branch || 'main'}
+                {isNonRepoIssue ? report.targetUrl || report.repo : report.branch || 'main'}
               </span>
               <span aria-hidden="true">·</span>
               <span>
@@ -332,7 +337,15 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
                 className="px-3 py-1.5 rounded-md text-xs font-medium border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#21262d] hover:bg-[#e6ebf1] dark:hover:bg-[#30363d] text-[#1f2328] dark:text-[#e6edf3] flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Play className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                <span>{isTesting ? 'Running Tests...' : 'Run Tests'}</span>
+                <span>
+                  {isTesting
+                    ? 'Running...'
+                    : report.issueType === 'security_audit'
+                    ? 'Run Security Audit'
+                    : report.issueType === 'app_endpoint'
+                    ? 'Run App Probe'
+                    : 'Run Tests'}
+                </span>
               </button>
             )}
 
@@ -348,7 +361,19 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
                 }`}
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>{isMerged ? 'Merged' : isMerging ? 'Merging...' : 'Approve & Merge'}</span>
+                <span>
+                  {isMerged
+                    ? isNonRepoIssue
+                      ? 'Verified'
+                      : 'Merged'
+                    : isMerging
+                    ? isNonRepoIssue
+                      ? 'Verifying...'
+                      : 'Merging...'
+                    : isNonRepoIssue
+                    ? 'Verify & Resolve'
+                    : 'Approve & Merge'}
+                </span>
               </button>
             )}
 
@@ -723,10 +748,10 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
         <div className="flex items-center gap-2 text-xs">
           <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
           <span className="font-semibold text-[#1f2328] dark:text-[#e6edf3]">
-            Syntax Check Passed
+            {isNonRepoIssue ? 'Mitigation Check Passed' : 'Syntax Check Passed'}
           </span>
           <span className="text-[#656d76] dark:text-[#8b949e]">
-            · Patch additions and deletions verified before merge
+            · {isNonRepoIssue ? 'Security and endpoint hardening diff verified' : 'Patch additions and deletions verified before merge'}
           </span>
         </div>
 
@@ -743,7 +768,19 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
               }`}
             >
               <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>{isMerged ? 'Merged' : isMerging ? 'Merging...' : 'Approve & Merge'}</span>
+              <span>
+                {isMerged
+                  ? isNonRepoIssue
+                    ? 'Verified'
+                    : 'Merged'
+                  : isMerging
+                  ? isNonRepoIssue
+                    ? 'Verifying...'
+                    : 'Merging...'
+                  : isNonRepoIssue
+                  ? 'Verify & Resolve'
+                  : 'Approve & Merge'}
+              </span>
             </button>
           )}
         </div>

@@ -340,6 +340,10 @@ testConnection();
 // Fetch a real GitHub profile from public GitHub API (via backend proxy or direct)
 export async function fetchRealGitHubUserProfile(username: string): Promise<DeveloperPeer> {
   const cleanHandle = username.trim().replace(/^@/, '');
+  if (!cleanHandle) {
+    throw new Error('GitHub username is required.');
+  }
+
   try {
     const res = await fetch(`/api/v1/github/profile/${encodeURIComponent(cleanHandle)}`);
     if (res.ok) {
@@ -347,67 +351,64 @@ export async function fetchRealGitHubUserProfile(username: string): Promise<Deve
       if (data?.peer) {
         return data.peer as DeveloperPeer;
       }
+    } else if (res.status === 404) {
+      throw new Error(`GitHub user @${cleanHandle} was not found.`);
     }
-  } catch {
-    // Proceed to direct public GitHub API fallback (works on Vercel or serverless)
+  } catch (err: any) {
+    if (err instanceof Error && err.message.includes('not found')) {
+      throw err;
+    }
+    // Proceed to direct public GitHub API fallback (for static/serverless edge)
   }
 
-  // Direct Public GitHub API Fallback
-  try {
-    const ghRes = await fetch(`https://api.github.com/users/${encodeURIComponent(cleanHandle)}`, {
-      headers: {
-        Accept: 'application/vnd.github+json',
-      },
-    });
-    if (ghRes.ok) {
-      const ghUser = await ghRes.json();
-      const initials = String(ghUser.name || ghUser.login || cleanHandle)
-        .split(' ')
-        .map((w: string) => w[0])
-        .join('')
-        .slice(0, 2)
-        .toUpperCase();
+  const [ghRes, reposRes] = await Promise.all([
+    fetch(`https://api.github.com/users/${encodeURIComponent(cleanHandle)}`, {
+      headers: { Accept: 'application/vnd.github+json' },
+    }),
+    fetch(
+      `https://api.github.com/users/${encodeURIComponent(cleanHandle)}/repos?sort=updated&per_page=5`,
+      { headers: { Accept: 'application/vnd.github+json' } }
+    ),
+  ]);
 
-      return {
-        id: `gh-${cleanHandle.toLowerCase()}`,
-        handle: cleanHandle,
-        name: ghUser.name || cleanHandle,
-        role: ghUser.bio || 'Open Source Contributor',
-        organization: ghUser.company || 'GitHub Community',
-        avatarUrl:
-          ghUser.avatar_url ||
-          `https://avatars.githubusercontent.com/${encodeURIComponent(cleanHandle)}`,
-        youFollowThem: true,
-        theyFollowYou: true,
-        proofOfWorkCommits: Math.max(24, (ghUser.public_repos || 4) * 12),
-        mergedPrs: Math.max(6, Math.floor(((ghUser.public_repos || 4) * 12) / 4)),
-        maintainedRepos: [`${cleanHandle}/core-repo`, `${cleanHandle}/devtools`],
-        focusModeOptOut: false,
-        statusText: ghUser.bio || 'Active on GitHub',
-        activeBranch: 'main',
-        avatarInitials: initials,
-      };
-    }
-  } catch {
-    // Proceed to deterministic profile synthesis
+  if (!ghRes.ok) {
+    const errBody: any = await ghRes.json().catch(() => ({}));
+    throw new Error(
+      errBody?.message || `GitHub user @${cleanHandle} not found (HTTP ${ghRes.status}).`
+    );
   }
 
-  // Deterministic Peer Synthesis (for offline or rate-limited environments)
-  const initials = cleanHandle.slice(0, 2).toUpperCase() || 'GH';
+  const ghUser = await ghRes.json();
+  const reposList: any[] = reposRes.ok ? await reposRes.json().catch(() => []) : [];
+  const maintainedRepos = Array.isArray(reposList)
+    ? reposList.map((r: any) => String(r?.full_name || '')).filter(Boolean)
+    : [];
+
+  const initials =
+    String(ghUser.name || ghUser.login || cleanHandle)
+      .split(' ')
+      .filter(Boolean)
+      .map((w: string) => w[0])
+      .join('')
+      .slice(0, 2)
+      .toUpperCase() || 'GH';
+
   return {
     id: `gh-${cleanHandle.toLowerCase()}`,
-    handle: cleanHandle,
-    name: cleanHandle,
-    role: `Developer Peer (@${cleanHandle})`,
-    organization: 'GitHub Community',
-    avatarUrl: `https://avatars.githubusercontent.com/${encodeURIComponent(cleanHandle)}`,
+    handle: String(ghUser.login || cleanHandle),
+    name: String(ghUser.name || ghUser.login || cleanHandle),
+    role: String(ghUser.bio || 'GitHub User'),
+    organization: String(ghUser.company || 'GitHub'),
+    avatarUrl:
+      String(ghUser.avatar_url || '') ||
+      `https://avatars.githubusercontent.com/${encodeURIComponent(cleanHandle)}`,
     youFollowThem: true,
     theyFollowYou: true,
-    proofOfWorkCommits: 52,
-    mergedPrs: 14,
-    maintainedRepos: [`${cleanHandle}/runtime`, `${cleanHandle}/devtools`],
+    proofOfWorkCommits: Number(ghUser.public_repos || 0),
+    mergedPrs: 0,
+    maintainedRepos,
     focusModeOptOut: false,
-    statusText: 'Active in Nerve Workspace',
+    statusText: String(ghUser.bio || 'GitHub Member'),
     activeBranch: 'main',
     avatarInitials: initials,
   };
@@ -431,6 +432,7 @@ export async function syncAuthenticatedUserAndPeers(
         const data = d.data();
         const initials = String(data.name || data.handle || 'GH')
           .split(' ')
+          .filter(Boolean)
           .map((w: string) => w[0])
           .join('')
           .slice(0, 2)
@@ -444,9 +446,9 @@ export async function syncAuthenticatedUserAndPeers(
           avatarUrl: data.avatarUrl,
           youFollowThem: Boolean(data.youFollowThem),
           theyFollowYou: Boolean(data.theyFollowYou),
-          proofOfWorkCommits: Number(data.proofOfWorkCommits || 100),
-          mergedPrs: Math.max(12, Math.floor(Number(data.proofOfWorkCommits || 100) / 4)),
-          maintainedRepos: ['acme-cloud/edge-router', 'vercel/next-edge-cache'],
+          proofOfWorkCommits: Number(data.proofOfWorkCommits || 0),
+          mergedPrs: Number(data.mergedPrs || 0),
+          maintainedRepos: Array.isArray(data.maintainedRepos) ? data.maintainedRepos : [],
           focusModeOptOut: Boolean(data.focusModeOptOut),
           statusText: data.role,
           activeBranch: 'main',

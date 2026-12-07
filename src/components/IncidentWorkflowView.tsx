@@ -17,8 +17,16 @@ import {
   Clock,
   Square,
   Trash2,
+  ShieldAlert,
+  Globe,
+  Terminal,
 } from 'lucide-react';
-import { IncidentWorkflowReport } from '../data/incidentReports';
+import {
+  IncidentWorkflowReport,
+  isIncidentResolvedStatus,
+  getIncidentCategoryLabel,
+  getIncidentTargetLabel,
+} from '../data/incidentReports';
 import { PullRequestDiffViewer } from './PullRequestDiffViewer';
 
 interface IncidentWorkflowViewProps {
@@ -89,8 +97,11 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
     : undefined;
 
   const isInvestigating = activeReport ? activeReport.status === 'Investigating' : false;
-  const isMerged = activeReport ? activeReport.status.includes('Merged') : false;
+  const isMerged = activeReport ? isIncidentResolvedStatus(activeReport.status) : false;
   const isTesting = activeReport ? activeReport.status === 'Testing Fix' : false;
+  const isAppIssue = activeReport?.issueType === 'app_endpoint';
+  const isSecurityIssue = activeReport?.issueType === 'security_audit';
+  const isNonRepoIssue = isAppIssue || isSecurityIssue;
 
   const currentAiAnalysis = activeReport ? aiTriageState[activeReport.ticketId] : null;
 
@@ -99,29 +110,65 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
         {
           index: 0,
           id: 'reported',
-          label: '1. Bug Reported',
-          sublabel: `${activeReport.ticketId} (${activeReport.filePath.split('/').pop()}:L${activeReport.lineNumber})`,
+          label: isSecurityIssue
+            ? '1. Finding Logged'
+            : isAppIssue
+            ? '1. App Issue Logged'
+            : '1. Bug Reported',
+          sublabel: isSecurityIssue
+            ? `${activeReport.ticketId} (${activeReport.severity || 'Security'})`
+            : isAppIssue
+            ? `${activeReport.ticketId} (${activeReport.httpMethod || 'HTTP'} Probe)`
+            : `${activeReport.ticketId} (${activeReport.filePath.split('/').pop()}:L${activeReport.lineNumber})`,
           state: 'completed',
         },
         {
           index: 1,
           id: 'architecture',
-          label: '2. Profiled',
-          sublabel: activeReport.architectureBreakdown.runtime.split('/')[0].trim(),
+          label: isSecurityIssue
+            ? '2. Threat Profiled'
+            : isAppIssue
+            ? '2. Endpoint Profiled'
+            : '2. Profiled',
+          sublabel:
+            (isSecurityIssue && activeReport.securityProtocol) ||
+            activeReport.architectureBreakdown.runtime.split('/')[0].trim(),
           state: isMerged || isTesting ? 'completed' : 'active',
         },
         {
           index: 2,
           id: 'shark_test',
-          label: '3. Shark Fix & Test',
-          sublabel: isMerged ? 'Tests Passed' : isTesting ? 'Running Suite' : 'Patch Ready',
+          label: isSecurityIssue
+            ? '3. Hardening & Audit'
+            : isAppIssue
+            ? '3. CLI Probe & Patch'
+            : '3. Shark Fix & Test',
+          sublabel: isMerged
+            ? isNonRepoIssue
+              ? 'Audit Passed'
+              : 'Tests Passed'
+            : isTesting
+            ? isNonRepoIssue
+              ? 'Running Probe'
+              : 'Running Suite'
+            : 'Patch Ready',
           state: isMerged ? 'completed' : isTesting ? 'active' : 'pending',
         },
         {
           index: 3,
           id: 'merged',
-          label: '4. PR Merged',
-          sublabel: isMerged ? 'Deployed' : 'Awaiting Merge',
+          label: isSecurityIssue
+            ? '4. Hardened & Verified'
+            : isAppIssue
+            ? '4. Mitigated & Verified'
+            : '4. PR Merged',
+          sublabel: isMerged
+            ? isNonRepoIssue
+              ? 'Verified'
+              : 'Deployed'
+            : isNonRepoIssue
+            ? 'Awaiting Verify'
+            : 'Awaiting Merge',
           state: isMerged ? 'completed' : 'pending',
         },
       ]
@@ -341,12 +388,16 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
       let summaryText = '';
       let patchSnippet = '';
       try {
+        const targetContext =
+          activeReport.issueType === 'app_endpoint' || activeReport.issueType === 'security_audit'
+            ? `target ${activeReport.targetUrl || activeReport.repo} (${activeReport.securityProtocol || activeReport.httpMethod || 'CLI probe'}, cmd: ${activeReport.verificationCommand || 'curl/anchor test'})`
+            : `${activeReport.repo}#${activeReport.branch}/${activeReport.filePath}:L${activeReport.lineNumber}`;
         const res = await fetch('/api/v1/ai/collaborate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
           body: JSON.stringify({
-            prompt: `Analyze incident ${activeReport.ticketId} (${activeReport.summary}) in ${activeReport.repo}#${activeReport.branch}/${activeReport.filePath}:L${activeReport.lineNumber}. Explain the root cause from the stack trace and suggest a concrete fix.`,
+            prompt: `Analyze incident ${activeReport.ticketId} (${activeReport.summary}) on ${targetContext}. Explain the root cause from the logs/output and suggest a concrete fix or security hardening patch.`,
             mode: 'code',
             surface: 'incidents',
             repo: activeReport.repo,
@@ -355,6 +406,10 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
             codeSnippet: activeReport.stackTrace,
             incidentTicket: {
               ticketId: activeReport.ticketId,
+              issueType: activeReport.issueType,
+              targetUrl: activeReport.targetUrl,
+              severity: activeReport.severity,
+              verificationCommand: activeReport.verificationCommand,
               summary: activeReport.summary,
               filePath: activeReport.filePath,
               lineNumber: activeReport.lineNumber,
@@ -378,17 +433,18 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
           .map((l) => l.trim())
           .find(Boolean) || activeReport.summary;
 
+      const targetDisplay = getIncidentTargetLabel(activeReport);
       const analysis: AiTriageAnalysis = {
         confidence: summaryText ? 'Verified via Nerve Shark' : 'Log Summary',
-        errorSignature: `${firstTraceLine.slice(0, 72)} (${activeReport.filePath}:${activeReport.lineNumber})`,
+        errorSignature: `${firstTraceLine.slice(0, 72)} (${targetDisplay})`,
         rootCauseAnalysis:
           summaryText ||
-          `Reported issue "${activeReport.summary}" at ${activeReport.repo}/${activeReport.filePath}:L${activeReport.lineNumber}. ${activeReport.architectureBreakdown.rootCause}.`,
+          `Reported issue "${activeReport.summary}" on ${targetDisplay}. ${activeReport.architectureBreakdown.rootCause}.`,
         suggestedPatchSnippet:
           patchSnippet ||
           activeReport.implementedFix.diff ||
-          `@@ -${activeReport.lineNumber},2 +${activeReport.lineNumber},4 @@\n+ // Validate inputs and guard ${activeReport.filePath}:L${activeReport.lineNumber}\n`,
-        blastRadiusScore: activeReport.architectureBreakdown.blastRadius || activeReport.filePath,
+          `@@ -${activeReport.lineNumber},2 +${activeReport.lineNumber},4 @@\n+ // Validate inputs and harden ${targetDisplay}\n`,
+        blastRadiusScore: activeReport.architectureBreakdown.blastRadius || targetDisplay,
       };
       setAiTriageState((prev) => ({
         ...prev,
@@ -460,13 +516,17 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                         {report.ticketId}
                       </span>
                       <span className="text-[#656d76] dark:text-[#8b949e]" aria-hidden="true">·</span>
+                      <span className="text-blue-600 dark:text-blue-400 font-semibold">
+                        {getIncidentCategoryLabel(report.issueType)}
+                      </span>
+                      <span className="text-[#656d76] dark:text-[#8b949e]" aria-hidden="true">·</span>
                       <span className="text-[#1f2328] dark:text-[#e6edf3] truncate">
-                        {report.repo}/{report.filePath}:L{report.lineNumber}
+                        {getIncidentTargetLabel(report)}
                       </span>
                       <span className="text-[#656d76] dark:text-[#8b949e]" aria-hidden="true">·</span>
                       <span
                         className={`font-semibold ${
-                          report.status.includes('Merged')
+                          isIncidentResolvedStatus(report.status)
                             ? 'text-emerald-700 dark:text-emerald-400'
                             : 'text-amber-700 dark:text-amber-400'
                         }`}
@@ -525,10 +585,10 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
             <h1 className="text-base font-bold text-[#1f2328] dark:text-[#e6edf3]">
               {reports.length > 0 ? 'Incident Workflow Ready' : 'No open incidents'}
             </h1>
-            <p className="text-xs text-[#656d76] dark:text-[#8b949e] leading-relaxed max-w-md mx-auto">
+            <p className="text-xs text-[#656d76] dark:text-[#8b949e] leading-relaxed max-w-lg mx-auto">
               {reports.length > 0
-                ? 'Start a new issue, trigger a GitHub issue webhook, or continue a recorded incident entry below.'
-                : 'Create a new issue or trigger a GitHub issue webhook to track incidents, inspect logs, and review fixes.'}
+                ? 'Start a new repository, tested app, or security audit issue, trigger a webhook, or continue a recorded incident entry below.'
+                : 'Create a new issue for a repository, tested app endpoint, or security audit — or trigger a webhook to inspect logs, run CLI probes, and verify fixes.'}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -589,13 +649,17 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                     {latestReport.ticketId}
                   </span>
                   <span className="text-[#656d76] dark:text-[#8b949e]" aria-hidden="true">·</span>
+                  <span className="text-blue-600 dark:text-blue-400 font-semibold">
+                    {getIncidentCategoryLabel(latestReport.issueType)}
+                  </span>
+                  <span className="text-[#656d76] dark:text-[#8b949e]" aria-hidden="true">·</span>
                   <span className="text-[#1f2328] dark:text-[#e6edf3] truncate">
-                    {latestReport.repo}/{latestReport.filePath}:L{latestReport.lineNumber}
+                    {getIncidentTargetLabel(latestReport)}
                   </span>
                   <span className="text-[#656d76] dark:text-[#8b949e]" aria-hidden="true">·</span>
                   <span
                     className={`font-semibold ${
-                      latestReport.status.includes('Merged')
+                      isIncidentResolvedStatus(latestReport.status)
                         ? 'text-emerald-700 dark:text-emerald-400'
                         : 'text-amber-700 dark:text-amber-400'
                     }`}
@@ -649,8 +713,12 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
           <div className="flex items-center gap-1.5 text-xs font-mono min-w-0">
             <span className="font-bold text-[#1f2328] dark:text-[#e6edf3] shrink-0">Incidents</span>
             <span className="text-[#656d76] dark:text-[#8b949e] shrink-0">/</span>
-            <span className="text-blue-600 dark:text-blue-400 font-semibold truncate max-w-[200px]">
-              {activeReport.repo}
+            <span className="text-[#656d76] dark:text-[#8b949e] shrink-0">
+              {getIncidentCategoryLabel(activeReport.issueType)}
+            </span>
+            <span className="text-[#656d76] dark:text-[#8b949e] shrink-0">/</span>
+            <span className="text-blue-600 dark:text-blue-400 font-semibold truncate max-w-[220px]">
+              {activeReport.targetUrl || activeReport.repo}
             </span>
             <span className="text-[#656d76] dark:text-[#8b949e] shrink-0">/</span>
             <span className="text-[#656d76] dark:text-[#8b949e] shrink-0">{activeReport.ticketId}</span>
@@ -680,7 +748,7 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
               }`}
             >
               <GitPullRequest className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
-              <span>Pull Request Diff</span>
+              <span>{isNonRepoIssue ? 'Mitigation Diff' : 'Pull Request Diff'}</span>
             </button>
           </div>
         </div>
@@ -825,11 +893,13 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                     >
                       <div className="flex items-center justify-between gap-2 mb-1">
                         <span className="text-xs font-semibold font-mono text-[#1f2328] dark:text-[#e6edf3] truncate">
-                          {(report.repo.split('/')[1] || report.repo)}/{sectionName}:L{report.lineNumber}
+                          {report.issueType === 'app_endpoint' || report.issueType === 'security_audit'
+                            ? getIncidentTargetLabel(report)
+                            : `${report.repo.split('/')[1] || report.repo}/${sectionName}:L${report.lineNumber}`}
                         </span>
                         <span
                           className={`text-[11px] font-medium shrink-0 ${
-                            report.status.includes('Merged')
+                            isIncidentResolvedStatus(report.status)
                               ? 'text-emerald-700 dark:text-emerald-400'
                               : 'text-amber-700 dark:text-amber-400'
                           }`}
@@ -857,13 +927,32 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                         {activeReport.ticketId}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span>
-                        {activeReport.repo}#{activeReport.branch}
+                      <span className="inline-flex items-center gap-1 font-semibold text-blue-600 dark:text-blue-400">
+                        {isSecurityIssue ? (
+                          <ShieldAlert className="w-3.5 h-3.5" />
+                        ) : isAppIssue ? (
+                          <Globe className="w-3.5 h-3.5" />
+                        ) : null}
+                        <span>{getIncidentCategoryLabel(activeReport.issueType)}</span>
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate">
+                        {isSecurityIssue
+                          ? `${activeReport.severity || 'High'} · ${activeReport.securityProtocol || 'Security Enclave'} · ${activeReport.targetUrl || activeReport.repo}`
+                          : isAppIssue
+                          ? `${activeReport.httpMethod || 'GET'} · ${activeReport.targetUrl || `${activeReport.repo}${activeReport.filePath}`}`
+                          : `${activeReport.repo}#${activeReport.branch}`}
                       </span>
                     </div>
                     <h2 className="text-sm font-bold text-[#1f2328] dark:text-[#e6edf3]">
                       {activeReport.summary}
                     </h2>
+                    {activeReport.verificationCommand && (
+                      <div className="inline-flex items-center gap-1.5 text-[11px] font-mono text-[#656d76] dark:text-[#8b949e] bg-[#f6f8fa] dark:bg-[#0d1117] px-2 py-1 rounded border border-[#d0d7de] dark:border-[#30363d] max-w-full">
+                        <Terminal className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+                        <span className="truncate">{activeReport.verificationCommand}</span>
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
@@ -874,7 +963,13 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                       className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                     >
                       <Play className="w-3.5 h-3.5" />
-                      <span>Run Tests</span>
+                      <span>
+                        {isSecurityIssue
+                          ? 'Run Security Audit'
+                          : isAppIssue
+                          ? 'Run App Probe'
+                          : 'Run Tests'}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -883,7 +978,15 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                       className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>{isMerged ? 'Merged' : 'Merge PR'}</span>
+                      <span>
+                        {isMerged
+                          ? isNonRepoIssue
+                            ? 'Verified'
+                            : 'Merged'
+                          : isNonRepoIssue
+                          ? 'Verify & Resolve'
+                          : 'Merge PR'}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -922,7 +1025,9 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                       </span>
                     </div>
                     <p className="text-xs text-[#656d76] dark:text-[#8b949e]">
-                      Inspects CI failure logs and stack traces to suggest a fix before review.
+                      {isNonRepoIssue
+                        ? 'Inspects HTTP probe responses, security headers, and CLI audit logs to recommend hardening fixes.'
+                        : 'Inspects CI failure logs and stack traces to suggest a fix before review.'}
                     </p>
                   </div>
 
@@ -1003,7 +1108,7 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                           onClick={() => setActiveSubView('pr_diff')}
                           className="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                         >
-                          Open Pull Request Diff →
+                          {isNonRepoIssue ? 'Open Mitigation Diff →' : 'Open Pull Request Diff →'}
                         </button>
                       </div>
                       <pre className="rounded border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#161b22] p-2.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300 overflow-x-auto">
@@ -1013,7 +1118,7 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                   </div>
                 ) : (
                   <p className="py-3 text-xs text-[#656d76] dark:text-[#8b949e]">
-                    Select <strong className="text-[#1f2328] dark:text-[#e6edf3]">Analyze Failure Logs</strong> to inspect this stack trace and generate a suggested code patch.
+                    Select <strong className="text-[#1f2328] dark:text-[#e6edf3]">Analyze Failure Logs</strong> to inspect {isNonRepoIssue ? 'probe logs and security headers' : 'this stack trace'} and generate a suggested {isNonRepoIssue ? 'hardening patch' : 'code patch'}.
                   </p>
                 )}
               </div>
@@ -1022,9 +1127,17 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                 <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#161b22] p-4 space-y-3">
                   <h3 className="text-xs font-semibold text-[#1f2328] dark:text-[#e6edf3] flex items-center gap-1.5 border-b border-[#d0d7de] dark:border-[#30363d] pb-2">
                     <Layers className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                    <span>Architecture Context</span>
+                    <span>{isNonRepoIssue ? 'App & Security Context' : 'Architecture Context'}</span>
                   </h3>
                   <div className="space-y-2.5 text-xs">
+                    {activeReport.targetUrl && (
+                      <div>
+                        <span className="text-[#656d76] dark:text-[#8b949e] block">Target URL / App</span>
+                        <span className="font-mono text-blue-600 dark:text-blue-400 break-all">
+                          {activeReport.targetUrl}
+                        </span>
+                      </div>
+                    )}
                     <div>
                       <span className="text-[#656d76] dark:text-[#8b949e] block">Service Layer</span>
                       <span className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
@@ -1032,9 +1145,11 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                       </span>
                     </div>
                     <div>
-                      <span className="text-[#656d76] dark:text-[#8b949e] block">Runtime</span>
+                      <span className="text-[#656d76] dark:text-[#8b949e] block">Runtime / Protocol</span>
                       <span className="font-mono text-[#1f2328] dark:text-[#e6edf3]">
-                        {activeReport.architectureBreakdown.runtime}
+                        {activeReport.securityProtocol
+                          ? `${activeReport.architectureBreakdown.runtime} · ${activeReport.securityProtocol}`
+                          : activeReport.architectureBreakdown.runtime}
                       </span>
                     </div>
                     <div>
@@ -1050,7 +1165,7 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                   <div className="flex items-center justify-between gap-2 border-b border-[#d0d7de] dark:border-[#30363d] pb-2">
                     <h3 className="text-xs font-semibold text-[#1f2328] dark:text-[#e6edf3] flex items-center gap-1.5">
                       <FileCode className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                      <span>Proposed Patch</span>
+                      <span>{isNonRepoIssue ? 'Proposed Mitigation' : 'Proposed Patch'}</span>
                     </h3>
                     <button
                       type="button"
@@ -1058,7 +1173,7 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                       className="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 cursor-pointer whitespace-nowrap"
                     >
                       <GitPullRequest className="w-3.5 h-3.5" />
-                      <span>Review Diff</span>
+                      <span>{isNonRepoIssue ? 'Review Mitigation' : 'Review Diff'}</span>
                     </button>
                   </div>
                   <div className="text-[11px] font-mono text-[#656d76] dark:text-[#8b949e] truncate">

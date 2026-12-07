@@ -42,6 +42,11 @@ export interface RepositoryContext {
 export interface IncidentTicket {
   ticketId: string;
   reporterHandle: string;
+  issueType?: 'repository' | 'app_endpoint' | 'security_audit';
+  targetUrl?: string;
+  httpMethod?: string;
+  severity?: 'Critical' | 'High' | 'Medium' | 'Low';
+  verificationCommand?: string;
   targetRepo: string;
   branch: string;
   filePath: string;
@@ -49,7 +54,11 @@ export interface IncidentTicket {
   summary: string;
   stackTrace: string;
   clientPlatform: string;
-  status: 'Open — Triage Live' | 'Pairing in Codespaces' | 'PR Merged — Resolved';
+  status:
+    | 'Open — Triage Live'
+    | 'Pairing in Codespaces'
+    | 'PR Merged — Resolved'
+    | 'Mitigated — Resolved';
   createdAt: string;
 }
 
@@ -317,12 +326,36 @@ export function PeerFileAndChatChannel({ roomId, passphrase, localHandle }: {
       ticketId,
       repo,
       branch: "main",
-      filePath: "src/proxy/stream-handler.ts",
+      filePath: "src/handler.ts",
       lineNumber: 142,
       failureLogs: logs,
     }),
   });
   return res.json();
+}`,
+  },
+  {
+    id: 'security-audit-probe-sdk',
+    platformName: 'Security & App Audit SDK',
+    category: 'Live HTTP, TLS, Anchor & CVE Auditing',
+    targetUseCase: 'Run real outbound HTTP/PowerShell/Python probes, TLS certificate checks, and CVE/security header audits via Nerve Terminal & Incident Dispatch',
+    protocolEndpoint: 'POST /api/v1/codespaces/execute · POST /api/v1/incidents/dispatch',
+    language: 'TypeScript',
+    architectureNotes: 'Executes outbound SSRF-guarded HTTP/TLS/DNS/OSV.dev probes and dispatches verified security or endpoint findings directly into the Incidents workflow.',
+    codeSnippet: `export async function auditEndpointSecurity(apiKey: string, targetUrl: string) {
+  const probe = await fetch("https://your-domain.com/api/v1/codespaces/execute", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": \`Bearer \${apiKey}\`,
+    },
+    body: JSON.stringify({
+      command: \`security audit \${targetUrl}\`,
+      repo: "workspace",
+      branch: "main",
+    }),
+  });
+  return probe.json();
 }`,
   },
   {

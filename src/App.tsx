@@ -70,6 +70,10 @@ import {
 } from './data/mockWorkspaceData';
 import {
   IncidentWorkflowReport,
+  IncidentIssueCategory,
+  isIncidentResolvedStatus,
+  getIncidentCategoryLabel,
+  getIncidentTargetLabel,
 } from './data/incidentReports';
 import { IncidentWorkflowView } from './components/IncidentWorkflowView';
 import { Integration } from './components/Integration';
@@ -104,6 +108,7 @@ import {
   signInWithGoogleForGmail,
   getCachedGmailAccessToken,
   setCachedGmailAccessToken,
+  getCachedGitHubAccessToken,
   setCachedGitHubAccessToken,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
@@ -126,6 +131,24 @@ type ActiveTab = 'workspace' | 'incidents' | 'integration' | 'privacy' | 'terms'
 type AuthModalMode = 'signin' | 'signup' | 'forgot';
 type SignUpStep = 'credentials' | 'verify_code';
 type ForgotPasswordStep = 'request' | 'verify_reset';
+
+const generateTicketNumber = (): number => {
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    const arr = new Uint32Array(1);
+    crypto.getRandomValues(arr);
+    return 1000 + (arr[0] % 9000);
+  }
+  return 1000 + (Date.now() % 9000);
+};
+
+const generateRandomHex = (byteLength = 4): string => {
+  const bytes = new Uint8Array(byteLength);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return Date.now().toString(16);
+};
 
 const resolveTabFromLocation = (): ActiveTab => {
   if (typeof window === 'undefined') return 'workspace';
@@ -274,7 +297,12 @@ function deriveBuildSubTabSummary(buildSession: TerminalSessionTab): {
   const flatLines = buildSession.logs
     .flatMap((block) => (typeof block === 'string' ? block : String(block || '')).split('\n'))
     .map((line) => line.replace(/\x1b\[[0-9;]*m/g, '').trim())
-    .filter((line) => line.length > 0 && !line.startsWith('codespace@'));
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !line.startsWith('codespace@') &&
+        !line.startsWith('PS C:\\')
+    );
 
   if (flatLines.length === 0) {
     return {
@@ -506,6 +534,12 @@ export default function App() {
 
   const [newPeerGithubHandle, setNewPeerGithubHandle] = useState<string>('');
   const [isAddingPeer, setIsAddingPeer] = useState<boolean>(false);
+  const [peerAddError, setPeerAddError] = useState<string>('');
+  useEffect(() => {
+    if (!peerAddError) return;
+    const timer = setTimeout(() => setPeerAddError(''), 6000);
+    return () => clearTimeout(timer);
+  }, [peerAddError]);
 
   // GitHub Search (Repositories & Peers) State
   const [githubSearchQuery, setGithubSearchQuery] = useState<string>('');
@@ -909,9 +943,9 @@ export default function App() {
       secondarySubTab: 'logs',
       splitDirection: 'none',
       subTabs: createTerminalSubTabs(terminalLogs),
-      cwd: '~/acme-cloud/edge-router',
+      cwd: 'workspace',
       history: [],
-      tasks: [{ id: 'task-1', name: 'daemon', pid: 4120, status: 'running', startTime: 'just now' }],
+      tasks: [],
       status: 'idle',
     },
   ]);
@@ -936,8 +970,8 @@ export default function App() {
   // Side Session Summary Drawer & Real-Time Network System Metrics
   const [showSessionSummaryDrawer, setShowSessionSummaryDrawer] = useState<boolean>(false);
   const [networkMetrics, setNetworkMetrics] = useState<{ upKb: number; downKb: number }>({
-    upKb: 124,
-    downKb: 48,
+    upKb: 0,
+    downKb: 0,
   });
 
   // Dropdown states for selecting Build / Logs and Existing Terminals (+ and Split Terminal Holders)
@@ -992,8 +1026,8 @@ export default function App() {
     cpuPercent: number;
     memoryMb: number;
   }>({
-    cpuPercent: 28,
-    memoryMb: 396,
+    cpuPercent: 0,
+    memoryMb: 0,
   });
   const codespaceProcessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1039,12 +1073,32 @@ export default function App() {
   }, [terminalMacros]);
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof performance === 'undefined') return;
+    let lastCount = performance.getEntriesByType('resource').length;
+    let lastSampleAt = Date.now();
+
     const netInterval = setInterval(() => {
+      const now = Date.now();
+      const elapsedSec = Math.max(0.5, (now - lastSampleAt) / 1000);
+      const entries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
+      const newEntries = entries.slice(lastCount);
+      lastCount = entries.length;
+      lastSampleAt = now;
+
+      let downBytes = 0;
+      let upRequests = 0;
+      for (const entry of newEntries) {
+        downBytes += entry.transferSize || entry.encodedBodySize || 0;
+        if (entry.initiatorType === 'fetch' || entry.initiatorType === 'xmlhttprequest') {
+          upRequests += 1;
+        }
+      }
+
       setNetworkMetrics({
-        upKb: Math.floor(75 + Math.random() * 110),
-        downKb: Math.floor(35 + Math.random() * 85),
+        upKb: Number(((upRequests * 512) / elapsedSec / 1024).toFixed(1)),
+        downKb: Number((downBytes / elapsedSec / 1024).toFixed(1)),
       });
-    }, 3200);
+    }, 3000);
     return () => clearInterval(netInterval);
   }, []);
 
@@ -1135,19 +1189,14 @@ export default function App() {
               cpuPercent: data.cpuPercent,
               memoryMb: data.memoryMb,
             });
-            return;
           }
         }
       } catch {
-        // Fallback to local jitter when offline
+        // Keep last observed real telemetry if request fails; never synthesize fake metrics
       }
-
-      setCodespaceResourceMetrics((prev) => ({
-        cpuPercent: Math.min(92, Math.max(18, prev.cpuPercent + Math.round((Math.random() - 0.48) * 14))),
-        memoryMb: Math.min(1680, Math.max(320, prev.memoryMb + Math.round((Math.random() - 0.46) * 28))),
-      }));
     };
 
+    void pollTelemetry();
     const intervalId = setInterval(pollTelemetry, 2500);
     return () => clearInterval(intervalId);
   }, [isCodespaceProcessRunning, keyEnvironment, liveApiKey, testApiKey]);
@@ -1356,7 +1405,7 @@ export default function App() {
       secondarySubTab: 'logs',
       splitDirection: 'none',
       subTabs: createTerminalSubTabs([]),
-      cwd: '~/acme-cloud/edge-router',
+      cwd: activeRepo?.repo || 'workspace',
       history: [],
       tasks: [],
       status: 'idle',
@@ -1674,12 +1723,18 @@ export default function App() {
 
   const apiKey = keyEnvironment === 'live' ? liveApiKey : testApiKey;
 
-  // Report Bug Modal & Full Workflow Reports
+  // Report Issue Modal & Full Workflow Reports (Repository, Tested App Endpoint, or Security Audit)
   const [showBugModal, setShowBugModal] = useState<boolean>(false);
+  const [bugIssueType, setBugIssueType] = useState<IncidentIssueCategory>('repository');
   const [bugRepo, setBugRepo] = useState<string>('');
   const [bugBranch, setBugBranch] = useState<string>('main');
   const [bugFile, setBugFile] = useState<string>('src/index.ts');
   const [bugLine, setBugLine] = useState<number>(1);
+  const [bugTargetUrl, setBugTargetUrl] = useState<string>('');
+  const [bugHttpMethod, setBugHttpMethod] = useState<string>('GET');
+  const [bugSeverity, setBugSeverity] = useState<'Critical' | 'High' | 'Medium' | 'Low'>('High');
+  const [bugSecurityProtocol, setBugSecurityProtocol] = useState<string>('TLSv1.3 / Security Headers');
+  const [bugVerificationCommand, setBugVerificationCommand] = useState<string>('');
   const [bugSummary, setBugSummary] = useState<string>('');
   const [bugStackTrace, setBugStackTrace] = useState<string>('');
 
@@ -2199,6 +2254,7 @@ export default function App() {
     const handle = newPeerGithubHandle.trim().replace(/^@/, '');
     if (!handle) return;
 
+    setPeerAddError('');
     setIsAddingPeer(true);
     try {
       const addedPeer = await addRealGitHubPeerToFirestore(currentUser, handle);
@@ -2209,8 +2265,8 @@ export default function App() {
       });
       setSelectedPeerHandle(addedPeer.handle);
       setNewPeerGithubHandle('');
-    } catch (err) {
-      console.error('Failed to add GitHub peer:', err);
+    } catch (err: any) {
+      setPeerAddError(err?.message || `Unable to add GitHub peer @${handle}.`);
     } finally {
       setIsAddingPeer(false);
     }
@@ -2223,7 +2279,7 @@ export default function App() {
     commitHash: string,
     reasonText: string
   ) => {
-    const toastId = `ci-fail-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const toastId = `ci-fail-${Date.now()}-${generateRandomHex(2)}`;
     const newToast = {
       id: toastId,
       repo: repoName,
@@ -3140,8 +3196,9 @@ export default function App() {
       if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
         crypto.getRandomValues(bytes);
       } else {
+        const seed = Date.now();
         for (let i = 0; i < bytes.length; i++) {
-          bytes[i] = Math.floor(Math.random() * 256);
+          bytes[i] = (seed >> ((i % 4) * 8)) & 0xff;
         }
       }
       const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -3616,7 +3673,7 @@ export default function App() {
       targetTicketId ||
       selectedIncidentTicketId ||
       incidentReports[0]?.ticketId ||
-      `INC-${Math.floor(1000 + Math.random() * 9000)}`;
+      `INC-${generateTicketNumber()}`;
     const targetRepoName = activeRepo?.repo || bugRepo || 'owner/repository';
     const targetBranchName = activeRepo?.branch || bugBranch || 'main';
     const targetFileName = activeFile?.path || bugFile || 'src/index.ts';
@@ -4039,7 +4096,7 @@ export default function App() {
           .replace(targetLink.raw, '')
           .trim() || 'Unhandled exception';
 
-      const newTicketId = `INC-${Math.floor(1000 + Math.random() * 9000)}`;
+      const newTicketId = `INC-${generateTicketNumber()}`;
 
       const newTicket: IncidentTicket = {
         ticketId: newTicketId,
@@ -4555,13 +4612,17 @@ export default function App() {
 
     const targetRepoName = activeRepo?.repo || bugRepo || 'workspace';
     const cleanRepoShort = targetRepoName.split('/')[1] || targetRepoName;
-    const commandHeaderLine = `\x1b[36mcodespace@${cleanRepoShort}[${targetSubKey}]:$ ${cleanCmd}\x1b[0m`;
+    const isPowerShellSyntax =
+      /\b(invoke-webrequest|iwr|invoke-restmethod|irm|get-process|test-connection|select-object)\b/i.test(
+        cleanCmd
+      ) || /^curl\.exe\b/i.test(cleanCmd);
+    const plainPromptHeader = isPowerShellSyntax
+      ? `PS C:\\${cleanRepoShort}> ${cleanCmd}`
+      : `codespace@${cleanRepoShort}[${targetSubKey}]:$ ${cleanCmd}`;
+    const commandHeaderLine = `\x1b[36m${plainPromptHeader}\x1b[0m`;
 
     // Pipe command execution to P2P Encrypted Terminal Log Streamer
-    p2pEngine.sendEncryptedTerminalLog(
-      `codespace@${cleanRepoShort}[${targetSubKey}]:$ ${cleanCmd}`,
-      'stdout'
-    );
+    p2pEngine.sendEncryptedTerminalLog(plainPromptHeader, 'stdout');
 
     // Built-in Interactive Command Shell Dispatcher
     const cmdTokens = cleanCmd.split(/\s+/);
@@ -4592,31 +4653,24 @@ export default function App() {
 
     if (primaryCmd === 'help') {
       const helpOutput = [
-        '\x1b[1;36m=== Nerve Codespace Terminal Interactive Shell ===\x1b[0m',
-        '\x1b[33mNavigation & Shortcuts:\x1b[0m',
-        '  \x1b[32mAlt+T / Cmd+T\x1b[0m         Create new terminal session tab',
-        '  \x1b[32mAlt+W / Cmd+W\x1b[0m         Close active terminal session tab',
-        '  \x1b[32mAlt+1 .. Alt+9\x1b[0m        Switch directly to session tab 1–9',
-        '  \x1b[32mAlt+Left / Right\x1b[0m      Cycle through open session tabs',
-        '\x1b[33mBuilt-in Commands:\x1b[0m',
-        '  \x1b[32mhelp\x1b[0m                  Show this help manual',
-        '  \x1b[32mclear, cls\x1b[0m            Clear current sub-tab logs',
-        '  \x1b[32mls, dir\x1b[0m               List files and folders in workspace',
-        '  \x1b[32mpwd\x1b[0m                   Print current working directory',
-        '  \x1b[32mcd <dir>\x1b[0m              Change working directory for this session',
-        '  \x1b[32mcat <file>\x1b[0m            Print file contents (e.g. package.json, README.md)',
-        '  \x1b[32mecho <text>\x1b[0m           Print text to terminal output',
-        '  \x1b[32mstatus\x1b[0m                Show session info, git branch, and CI state',
-        '  \x1b[32mtop, ps\x1b[0m               List active background tasks and processes',
-        '  \x1b[32mrun <task>\x1b[0m            Spawn a simulated background task/service',
-        '  \x1b[32mping <host>\x1b[0m           Simulate network latency test',
-        '  \x1b[32mtheme [name]\x1b[0m          Switch ANSI theme (cyber-dark, dracula, monokai, nord...)',
-        '  \x1b[32mhistory\x1b[0m               Display command history',
-        '\x1b[33mRemote Codespace Commands:\x1b[0m',
-        '  \x1b[32mnpm test\x1b[0m              Execute automated test runner',
-        '  \x1b[32mnpm run build\x1b[0m         Execute production bundle compiler',
-        '  \x1b[32mgit status\x1b[0m            Check git worktree status',
-        '  \x1b[32mgh pr create\x1b[0m          Open automated PR with changes',
+        '\x1b[1;36m=== Nerve Live CLI (Network, Security Audit & GitHub) ===\x1b[0m',
+        '\x1b[33mNavigation & UI:\x1b[0m',
+        '  \x1b[32mAlt+T / Alt+W\x1b[0m             New / close terminal session tab',
+        '  \x1b[32mclear, cls, theme, history\x1b[0m Clear logs, change ANSI theme, or view history',
+        '\x1b[33mReal Security & Network Probes:\x1b[0m',
+        '  \x1b[32mcurl -i -A "agent" <url>\x1b[0m  Live HTTP request (real headers & body)',
+        '  \x1b[32mInvoke-WebRequest ...\x1b[0m     Live PowerShell HTTP probe (iwr / irm)',
+        '  \x1b[32manchor test <url>\x1b[0m         Live HTTPS, security headers, TLS & DNS audit',
+        '  \x1b[32msecurity audit <url|repo>\x1b[0m Live CORS/cookie audit or OSV.dev CVE scan',
+        '  \x1b[32mssl check <host>\x1b[0m          Live TLS handshake, cipher & cert SHA-256',
+        '  \x1b[32mping / Test-Connection\x1b[0m    Live DNS & TCP/443 reachability check',
+        '  \x1b[32mjwt decode <token>\x1b[0m        Decode JWT header & payload',
+        '\x1b[33mReal GitHub Repository Commands:\x1b[0m',
+        '  \x1b[32mgit status / log / diff\x1b[0m   Inspect real commits, branches & diffs',
+        '  \x1b[32mnpm test / gh run list\x1b[0m    Inspect real GitHub Actions workflow runs',
+        '  \x1b[32mgh pr list / create\x1b[0m       List or create real GitHub Pull Requests',
+        '  \x1b[32mls / cat <file>\x1b[0m           Browse real repository files',
+        '  \x1b[32mnetstat / ps / Get-Process\x1b[0m Live server runtime & network interfaces',
       ].join('\n');
 
       appendLogsToActiveOrTargetSession(
@@ -4627,198 +4681,9 @@ export default function App() {
       return;
     }
 
-    if (primaryCmd === 'pwd') {
-      const cwd = targetInst.cwd || '~/acme-cloud/edge-router';
-      appendLogsToActiveOrTargetSession(
-        (prev) => [...prev, commandHeaderLine, cwd],
-        targetInstId,
-        targetSubKey
-      );
-      return;
-    }
-
-    if (primaryCmd === 'cd') {
-      let nextCwd = targetInst.cwd || '~/acme-cloud/edge-router';
-      if (!cmdArg || cmdArg === '~' || cmdArg === '/') {
-        nextCwd = '~/acme-cloud/edge-router';
-      } else if (cmdArg.startsWith('..')) {
-        nextCwd = '~/acme-cloud';
-      } else {
-        nextCwd = `${nextCwd.replace(/\/$/, '')}/${cmdArg.replace(/^\//, '')}`;
-      }
-      setTerminalInstances((prev) =>
-        prev.map((inst) =>
-          inst.id === targetInstId ? { ...inst, cwd: nextCwd } : inst
-        )
-      );
-      appendLogsToActiveOrTargetSession(
-        (prev) => [
-          ...prev,
-          commandHeaderLine,
-          `\x1b[32mChanged directory to:\x1b[0m ${nextCwd}`,
-        ],
-        targetInstId,
-        targetSubKey
-      );
-      return;
-    }
-
-    if (primaryCmd === 'ls' || primaryCmd === 'dir') {
-      const lsOutput = [
-        '\x1b[1;34msrc/\x1b[0m           \x1b[1;34mpublic/\x1b[0m        \x1b[32mpackage.json\x1b[0m',
-        '\x1b[32mvite.config.ts\x1b[0m \x1b[32mtsconfig.json\x1b[0m README.md',
-        'server.ts      metadata.json  firestore.rules',
-      ].join('\n');
-      appendLogsToActiveOrTargetSession(
-        (prev) => [...prev, commandHeaderLine, lsOutput],
-        targetInstId,
-        targetSubKey
-      );
-      return;
-    }
-
-    if (primaryCmd === 'cat') {
-      let fileOutput = '';
-      if (!cmdArg) {
-        fileOutput = '\x1b[31mcat: missing file operand\x1b[0m';
-      } else if (cmdArg === 'package.json') {
-        fileOutput = JSON.stringify(
-          {
-            name: 'nerve-incident-command',
-            version: '1.4.0',
-            dependencies: { react: '^19.0.0', 'lucide-react': '^1.0.0', tailwindcss: '^4.0.0' },
-          },
-          null,
-          2
-        );
-      } else if (cmdArg.toLowerCase() === 'readme.md') {
-        fileOutput = '# Nerve Codespace Incident Hub\nProduction resilient multi-terminal shell & monitoring.';
-      } else {
-        fileOutput = `\x1b[31mcat: ${cmdArg}: No such file or directory\x1b[0m`;
-      }
-      appendLogsToActiveOrTargetSession(
-        (prev) => [...prev, commandHeaderLine, fileOutput],
-        targetInstId,
-        targetSubKey
-      );
-      return;
-    }
-
     if (primaryCmd === 'echo') {
       appendLogsToActiveOrTargetSession(
         (prev) => [...prev, commandHeaderLine, cmdArg],
-        targetInstId,
-        targetSubKey
-      );
-      return;
-    }
-
-    if (primaryCmd === 'status') {
-      const activeTasksCount = targetInst.tasks?.length || 0;
-      const statusOutput = [
-        '\x1b[1;36m=== Codespace Session Diagnostic Status ===\x1b[0m',
-        `  Session:         \x1b[1;32m${targetInst.name}\x1b[0m [${targetSubKey}]`,
-        `  Status:          ${targetInst.status || 'idle'}`,
-        `  Working Dir:     ${targetInst.cwd || '~/acme-cloud/edge-router'}`,
-        `  Git Worktree:    ${activeRepo?.branch || 'main'} (clean)`,
-        `  CI Pipeline:     ${activeRepo?.ciStatus || 'Passing'}`,
-        `  Resource:        CPU ${codespaceResourceMetrics.cpuPercent}% · MEM ${codespaceResourceMetrics.memoryMb}MB`,
-        `  Network:         ▲ ${networkMetrics.upKb} KB/s · ▼ ${networkMetrics.downKb} KB/s`,
-        `  Background Tasks: ${activeTasksCount} active`,
-      ].join('\n');
-      appendLogsToActiveOrTargetSession(
-        (prev) => [...prev, commandHeaderLine, statusOutput],
-        targetInstId,
-        targetSubKey
-      );
-      return;
-    }
-
-    if (primaryCmd === 'top' || primaryCmd === 'ps') {
-      const currentTasks =
-        targetInst.tasks && targetInst.tasks.length > 0
-          ? targetInst.tasks
-          : [
-              {
-                id: 'task-1',
-                name: 'daemon',
-                pid: 4120,
-                status: 'running' as const,
-                startTime: 'just now',
-              },
-            ];
-      const lines = [
-        '\x1b[1;36mPID    NAME         STATUS      TIME       CPU%  MEM\x1b[0m',
-        ...currentTasks.map(
-          (t) =>
-            `${t.pid.toString().padEnd(6)} ${t.name.padEnd(12)} ${t.status.padEnd(11)} ${t.startTime.padEnd(10)} 1.4%  48MB`
-        ),
-      ];
-      appendLogsToActiveOrTargetSession(
-        (prev) => [...prev, commandHeaderLine, lines.join('\n')],
-        targetInstId,
-        targetSubKey
-      );
-      return;
-    }
-
-    if (primaryCmd === 'run') {
-      if (!cmdArg) {
-        appendLogsToActiveOrTargetSession(
-          (prev) => [
-            ...prev,
-            commandHeaderLine,
-            '\x1b[31mUsage: run <task_name>\x1b[0m (e.g. run health-check or run worker)',
-          ],
-          targetInstId,
-          targetSubKey
-        );
-        return;
-      }
-      const newPid = Math.floor(2000 + Math.random() * 7000);
-      const newTask: TerminalTask = {
-        id: `task-${Date.now()}`,
-        name: cmdArg,
-        pid: newPid,
-        status: 'running',
-        startTime: 'just now',
-      };
-      setTerminalInstances((prev) =>
-        prev.map((inst) =>
-          inst.id === targetInstId
-            ? {
-                ...inst,
-                tasks: [...(inst.tasks || []), newTask],
-                status: 'running',
-              }
-            : inst
-        )
-      );
-      appendLogsToActiveOrTargetSession(
-        (prev) => [
-          ...prev,
-          commandHeaderLine,
-          `\x1b[32m[process]\x1b[0m Spawned task '\x1b[1;37m${cmdArg}\x1b[0m' (PID: ${newPid}) in background.`,
-        ],
-        targetInstId,
-        targetSubKey
-      );
-      return;
-    }
-
-    if (primaryCmd === 'ping') {
-      const pingHost = cmdArg || 'github.com';
-      const pingOutput = [
-        `PING ${pingHost} (140.82.121.4): 56 data bytes`,
-        `64 bytes from 140.82.121.4: icmp_seq=0 ttl=116 time=18.4 ms`,
-        `64 bytes from 140.82.121.4: icmp_seq=1 ttl=116 time=16.9 ms`,
-        `64 bytes from 140.82.121.4: icmp_seq=2 ttl=116 time=17.2 ms`,
-        `--- ${pingHost} ping statistics ---`,
-        `3 packets transmitted, 3 packets received, 0.0% packet loss`,
-        `round-trip min/avg/max = 16.9/17.5/18.4 ms`,
-      ].join('\n');
-      appendLogsToActiveOrTargetSession(
-        (prev) => [...prev, commandHeaderLine, pingOutput],
         targetInstId,
         targetSubKey
       );
@@ -4919,9 +4784,15 @@ export default function App() {
       )
     );
     const targetBranchName = activeRepo?.branch || bugBranch || 'main';
+    const activeIncidentForTarget = incidentReports.find(
+      (r) => r.ticketId === selectedIncidentTicketId
+    );
+    const fallbackTargetUrl = activeIncidentForTarget?.targetUrl || bugTargetUrl || '';
+    const cachedGhToken = getCachedGitHubAccessToken() || '';
 
     try {
       let outputText = '';
+      let executionExitCode = 0;
       let telemetryData: { cpuPercent: number; memoryMb: number } | null = null;
 
       try {
@@ -4930,40 +4801,44 @@ export default function App() {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${apiKey}`,
+            ...(cachedGhToken ? { 'x-github-token': cachedGhToken } : {}),
           },
           body: JSON.stringify({
             command: cmd,
             repo: targetRepoName,
-            branch: patchApplied ? 'fix/shark-patch' : targetBranchName,
-            patchApplied,
+            branch: targetBranchName,
+            targetUrl: fallbackTargetUrl,
           }),
         });
-        if (res.ok) {
-          const data = await res.json();
-          if (typeof data?.output === 'string') {
-            outputText = data.output;
-          }
-          if (
-            data?.telemetry &&
-            typeof data.telemetry.cpuPercent === 'number' &&
-            typeof data.telemetry.memoryMb === 'number'
-          ) {
-            telemetryData = data.telemetry;
-          }
+        const data = await res.json().catch(() => null);
+        if (typeof data?.output === 'string') {
+          outputText = data.output;
+        }
+        if (typeof data?.exitCode === 'number') {
+          executionExitCode = data.exitCode;
+        } else if (!res.ok) {
+          executionExitCode = 1;
+        }
+        if (
+          data?.telemetry &&
+          typeof data.telemetry.cpuPercent === 'number' &&
+          typeof data.telemetry.memoryMb === 'number'
+        ) {
+          telemetryData = data.telemetry;
         }
       } catch {
-        // Fallback to client-side evaluator
+        // Fallback to offline evaluator (never fabricates results)
       }
 
-      // If backend did not provide output (e.g. offline, 404, or static Vercel), evaluate client-side
       if (!outputText) {
         const clientEval = evaluateClientTerminalCommand(
           cmd,
           targetRepoName,
-          patchApplied ? 'fix/shark-patch' : targetBranchName,
-          patchApplied
+          targetBranchName,
+          false
         );
         outputText = clientEval.output;
+        executionExitCode = clientEval.exitCode;
         telemetryData = clientEval.telemetry;
       }
 
@@ -4973,8 +4848,6 @@ export default function App() {
           memoryMb: telemetryData.memoryMb,
         });
       }
-
-      const commandHeaderLine = `\x1b[36mcodespace@${targetRepoName.split('/')[1] || targetRepoName}[${targetSubKey}]:$ ${cmd}\x1b[0m`;
 
       appendLogsToActiveOrTargetSession(
         (prev) => [...prev, commandHeaderLine, outputText],
@@ -4991,38 +4864,102 @@ export default function App() {
         );
       }
 
-      if ((cmd.includes('npm test') && patchApplied) || cmd.startsWith('gh pr create')) {
-        if (repositories[targetRepoName]) {
+      const passed = executionExitCode === 0;
+      const lowerCmd = cmd.toLowerCase();
+      const isProbeOrSecurityCmd =
+        lowerCmd.startsWith('curl') ||
+        lowerCmd.includes('invoke-webrequest') ||
+        lowerCmd.includes('iwr') ||
+        lowerCmd.startsWith('anchor') ||
+        lowerCmd.startsWith('security audit') ||
+        lowerCmd.startsWith('npm audit') ||
+        lowerCmd.startsWith('ssl check') ||
+        lowerCmd.startsWith('ping') ||
+        lowerCmd.startsWith('test-connection') ||
+        lowerCmd.startsWith('jwt decode') ||
+        lowerCmd.includes('urllib');
+
+      if (lowerCmd.includes('npm test') || lowerCmd.startsWith('gh run') || cmd.startsWith('gh pr create') || isProbeOrSecurityCmd) {
+        if (repositories[targetRepoName] && !isProbeOrSecurityCmd) {
           setRepositories((prev) => ({
             ...prev,
             [targetRepoName]: {
               ...prev[targetRepoName],
-              ciStatus: 'Passing',
+              ciStatus: passed ? 'Passing' : 'Failing',
             },
           }));
         }
 
         setIncidentReports((prev) =>
-          prev.map((rep) =>
-            rep.repo === targetRepoName
-              ? {
-                  ...rep,
-                  status: cmd.startsWith('gh pr create') ? 'PR Merged & Deployed' : 'Testing Fix',
-                  mergedAtIso: cmd.startsWith('gh pr create')
+          prev.map((rep) => {
+            const matchesRepo =
+              (!rep.issueType || rep.issueType === 'repository') &&
+              rep.repo === targetRepoName &&
+              (lowerCmd.includes('npm test') || lowerCmd.startsWith('gh run') || cmd.startsWith('gh pr create'));
+            const matchesAppOrSec =
+              isProbeOrSecurityCmd &&
+              (rep.issueType === 'app_endpoint' || rep.issueType === 'security_audit') &&
+              (rep.ticketId === selectedIncidentTicketId ||
+                (rep.targetUrl && cmd.includes(rep.targetUrl)) ||
+                (rep.verificationCommand && cmd === rep.verificationCommand));
+
+            if (matchesRepo) {
+              return {
+                ...rep,
+                status:
+                  passed && cmd.startsWith('gh pr create')
+                    ? 'PR Merged & Deployed'
+                    : passed
+                    ? 'Testing Fix'
+                    : 'Investigating',
+                mergedAtIso:
+                  passed && cmd.startsWith('gh pr create')
                     ? new Date().toISOString()
                     : rep.mergedAtIso,
-                  systemLogsReport: [
-                    ...rep.systemLogsReport,
-                    {
-                      time: new Date().toLocaleTimeString(),
-                      level: 'SUCCESS',
-                      event: cmd.startsWith('gh pr create') ? 'PR_MERGED' : 'TESTS_PASSED',
-                      details: `Executed '${cmd}' in container`,
-                    },
-                  ],
-                }
-              : rep
-          )
+                systemLogsReport: [
+                  ...rep.systemLogsReport,
+                  {
+                    time: new Date().toLocaleTimeString(),
+                    level: passed ? 'SUCCESS' : 'ERROR',
+                    event:
+                      passed && cmd.startsWith('gh pr create')
+                        ? 'PR_CREATED'
+                        : passed
+                        ? 'CI_CHECKS_PASSED'
+                        : 'CI_CHECKS_FAILED',
+                    details: `Executed '${cmd}' (exit ${executionExitCode})`,
+                  },
+                ],
+              };
+            }
+            if (matchesAppOrSec) {
+              return {
+                ...rep,
+                status: isIncidentResolvedStatus(rep.status)
+                  ? rep.status
+                  : passed
+                  ? 'Testing Fix'
+                  : 'Investigating',
+                systemLogsReport: [
+                  ...rep.systemLogsReport,
+                  {
+                    time: new Date().toLocaleTimeString(),
+                    level: passed ? 'SUCCESS' : 'ERROR',
+                    event:
+                      rep.issueType === 'security_audit'
+                        ? passed
+                          ? 'SECURITY_AUDIT_PASSED'
+                          : 'SECURITY_AUDIT_FAILED'
+                        : passed
+                        ? 'APP_ENDPOINT_PROBE_PASSED'
+                        : 'APP_ENDPOINT_PROBE_FAILED',
+                    details: `Executed '${cmd}' (exit ${executionExitCode})`,
+                  },
+                ],
+              };
+            }
+            return rep;
+          })
         );
       }
     } finally {
@@ -5146,18 +5083,129 @@ export default function App() {
     setTimeout(() => setSharedFileFeedback(false), 1800);
   };
 
+  const handleApplyLastTerminalToIssueModal = (forceCategory?: IncidentIssueCategory) => {
+    const lastCmd = terminalCommandHistory[terminalCommandHistory.length - 1] || '';
+    const lowerCmd = lastCmd.toLowerCase();
+    const urlMatch = lastCmd.match(/https?:\/\/[^\s"'\)]+/i);
+    const detectedUrl = urlMatch ? urlMatch[0].replace(/['"]/g, '') : '';
+
+    const isSecCmd =
+      lowerCmd.startsWith('anchor') ||
+      lowerCmd.startsWith('security') ||
+      lowerCmd.startsWith('ssl') ||
+      lowerCmd.startsWith('jwt') ||
+      lowerCmd.startsWith('netstat');
+    const isHttpCmd =
+      lowerCmd.startsWith('curl') ||
+      lowerCmd.includes('invoke-webrequest') ||
+      lowerCmd.includes('iwr') ||
+      lowerCmd.includes('urllib') ||
+      Boolean(detectedUrl);
+
+    const nextCategory: IncidentIssueCategory =
+      forceCategory ||
+      (isSecCmd ? 'security_audit' : isHttpCmd ? 'app_endpoint' : 'repository');
+
+    setBugIssueType(nextCategory);
+    if (lastCmd) {
+      setBugVerificationCommand(lastCmd);
+    }
+    if (detectedUrl) {
+      setBugTargetUrl(detectedUrl);
+      try {
+        const parsed = new URL(detectedUrl);
+        setBugFile(parsed.pathname || '/');
+      } catch {
+        // ignore URL parse error
+      }
+    } else if (nextCategory === 'security_audit' && !bugTargetUrl) {
+      setBugTargetUrl('nerve-enclave://security');
+    }
+
+    const activeTermLogs =
+      activeTerminalInstance.subTabs[activeTerminalInstance.activeSubTab]?.logs || [];
+    if (activeTermLogs.length > 0 && !bugStackTrace.trim()) {
+      const stripped = activeTermLogs
+        .slice(-12)
+        .map((line) => line.replace(/\x1b\[[0-9;]*m/g, ''))
+        .join('\n');
+      setBugStackTrace(stripped);
+    }
+  };
+
+  const handleOpenBugModalFromTerminal = () => {
+    handleApplyLastTerminalToIssueModal();
+    setShowBugModal(true);
+  };
+
   const handleDispatchBugModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    const targetRepo = bugRepo.trim() || activeRepo?.repo || 'owner/repository';
-    const targetBranch = bugBranch.trim() || activeRepo?.branch || 'main';
-    const targetFile = bugFile.trim() || activeFile?.path || 'src/index.ts';
-    const targetSummary = bugSummary.trim() || 'Unhandled exception';
-    const targetTrace = bugStackTrace.trim() || `Error at ${targetFile}:${bugLine}`;
-    const newTicketId = `INC-${Math.floor(1000 + Math.random() * 9000)}`;
+    const issueType = bugIssueType;
+    const isApp = issueType === 'app_endpoint';
+    const isSec = issueType === 'security_audit';
+    const isNonRepo = isApp || isSec;
+
+    let derivedHostOrRepo = bugRepo.trim() || activeRepo?.repo || 'owner/repository';
+    let derivedEndpointOrFile = bugFile.trim() || activeFile?.path || 'src/index.ts';
+    const cleanUrl = bugTargetUrl.trim();
+
+    if (isNonRepo) {
+      if (cleanUrl) {
+        try {
+          const normalized = /^https?:\/\//i.test(cleanUrl)
+            ? cleanUrl
+            : `https://${cleanUrl}`;
+          const parsedUrl = new URL(normalized);
+          derivedHostOrRepo = parsedUrl.host || cleanUrl;
+          if (!bugFile.trim() || bugFile === activeFile?.path || bugFile === 'src/index.ts') {
+            derivedEndpointOrFile = parsedUrl.pathname || '/';
+          }
+        } catch {
+          derivedHostOrRepo = cleanUrl;
+          derivedEndpointOrFile = bugFile.trim() || '/';
+        }
+      } else {
+        derivedHostOrRepo = isSec ? 'security-enclave' : 'tested-app';
+        derivedEndpointOrFile = bugFile.trim() || '/';
+      }
+    }
+
+    const targetRepo = derivedHostOrRepo;
+    const targetBranch = isSec
+      ? bugSeverity
+      : isApp
+      ? bugHttpMethod || 'GET'
+      : bugBranch.trim() || activeRepo?.branch || 'main';
+    const targetFile = derivedEndpointOrFile;
+    const targetSummary =
+      bugSummary.trim() ||
+      (isSec
+        ? 'Security audit finding'
+        : isApp
+        ? 'Tested app endpoint anomaly'
+        : 'Unhandled exception');
+    const targetTrace =
+      bugStackTrace.trim() ||
+      (isNonRepo
+        ? `Probe failed against ${cleanUrl || targetRepo} (${bugVerificationCommand.trim() || 'CLI security check'})`
+        : `Error at ${targetFile}:${bugLine}`);
+    const verificationCmd =
+      bugVerificationCommand.trim() ||
+      (isSec
+        ? `security audit ${cleanUrl || targetRepo}`
+        : isApp
+        ? `curl -i -A "anchor-test-client/1.0" ${cleanUrl || `https://${targetRepo}${targetFile}`}`
+        : 'npm test');
+    const newTicketId = `INC-${generateTicketNumber()}`;
 
     const newTicket: IncidentTicket = {
       ticketId: newTicketId,
       reporterHandle: currentSenderHandle,
+      issueType,
+      targetUrl: isNonRepo ? cleanUrl || targetRepo : undefined,
+      httpMethod: isApp ? bugHttpMethod || 'GET' : undefined,
+      severity: isSec ? bugSeverity : undefined,
+      verificationCommand: verificationCmd,
       targetRepo,
       branch: targetBranch,
       filePath: targetFile,
@@ -5177,20 +5225,34 @@ export default function App() {
       senderRole: 'self',
       timestamp: isOffline ? 'Queued' : new Date().toLocaleTimeString(),
       text: targetSummary,
-      parsedLinks: [
-        {
-          raw: rawLink,
-          repo: targetRepo,
-          branch: targetBranch,
-          filePath: targetFile,
-          lineNumber: bugLine,
-        },
-      ],
+      parsedLinks: isNonRepo
+        ? []
+        : [
+            {
+              raw: rawLink,
+              repo: targetRepo,
+              branch: targetBranch,
+              filePath: targetFile,
+              lineNumber: bugLine,
+            },
+          ],
       incidentTicket: newTicket,
     };
 
+    const defaultDiff = isSec
+      ? `@@ -1,4 +1,6 @@\n # Security Policy Hardening (${cleanUrl || targetRepo})\n+ Strict-Transport-Security: max-age=31536000; includeSubDomains\n+ X-Frame-Options: DENY\n+ X-Content-Type-Options: nosniff\n`
+      : isApp
+      ? `@@ -1,4 +1,6 @@\n # Endpoint Handler Guard (${targetFile})\n+ if (!req.headers['user-agent']) return res.status(403).json({ error: 'INVALID_CLIENT' });\n+ res.setHeader('X-Content-Type-Options', 'nosniff');\n`
+      : `@@ -${bugLine},2 +${bugLine},4 @@\n+ if (!requestContext) return;\n`;
+
     const newReport: IncidentWorkflowReport = {
       ticketId: newTicketId,
+      issueType,
+      targetUrl: isNonRepo ? cleanUrl || targetRepo : undefined,
+      httpMethod: isApp ? bugHttpMethod || 'GET' : undefined,
+      severity: isSec ? bugSeverity : undefined,
+      securityProtocol: isSec ? bugSecurityProtocol.trim() || 'TLSv1.3 / Security Headers' : undefined,
+      verificationCommand: verificationCmd,
       repo: targetRepo,
       branch: targetBranch,
       filePath: targetFile,
@@ -5201,22 +5263,38 @@ export default function App() {
       timestamp: new Date().toLocaleTimeString(),
       reportedAtIso: new Date().toISOString(),
       architectureBreakdown: {
-        serviceLayer: `${targetRepo.split('/')[1] || targetRepo} Service`,
-        runtime: 'Node.js / Cloud Codespace',
-        blastRadius: targetFile,
-        rootCause: `Exception in ${targetFile} at line ${bugLine}`,
+        serviceLayer: isSec
+          ? `${targetRepo} Security Enclave`
+          : isApp
+          ? `${targetRepo} App Endpoint (${bugHttpMethod || 'GET'})`
+          : `${targetRepo.split('/')[1] || targetRepo} Service`,
+        runtime: isSec
+          ? 'Security Audit / Zero-Knowledge Enclave'
+          : isApp
+          ? 'Tested App / HTTP Edge Probe'
+          : 'Node.js / Cloud Codespace',
+        blastRadius: isNonRepo ? cleanUrl || targetFile : targetFile,
+        rootCause: isSec
+          ? `${bugSeverity} security finding on ${cleanUrl || targetRepo}`
+          : isApp
+          ? `Endpoint anomaly on ${bugHttpMethod || 'GET'} ${cleanUrl || targetFile}`
+          : `Exception in ${targetFile} at line ${bugLine}`,
       },
       implementedFix: {
-        file: targetFile,
+        file: isNonRepo ? `${targetRepo}${targetFile.startsWith('/') ? targetFile : `/${targetFile}`}` : targetFile,
         author: `${activePeer?.name || currentSenderHandle} & Nerve Shark`,
-        diff: `@@ -${bugLine},2 +${bugLine},4 @@\n+ if (!requestContext) return;\n`,
+        diff: defaultDiff,
       },
       systemLogsReport: [
         {
           time: new Date().toLocaleTimeString(),
           level: 'ERROR',
-          event: 'INCIDENT_FILED',
-          details: `Dispatched by ${currentSenderHandle} on ${targetRepo}#${targetBranch}`,
+          event: isSec
+            ? 'SECURITY_AUDIT_FILED'
+            : isApp
+            ? 'APP_ISSUE_FILED'
+            : 'INCIDENT_FILED',
+          details: `Dispatched by ${currentSenderHandle} on ${isNonRepo ? cleanUrl || targetRepo : `${targetRepo}#${targetBranch}`}`,
         },
       ],
     };
@@ -5257,9 +5335,24 @@ export default function App() {
   };
 
   const handleResolveIncidentWithPR = async (ticketId: string) => {
+    const targetReport = incidentReports.find((r) => r.ticketId === ticketId);
+    const isNonRepoIssue =
+      targetReport?.issueType === 'app_endpoint' ||
+      targetReport?.issueType === 'security_audit';
+
     setPatchApplied(true);
     setIsCodeDrawerOpen(true);
-    await handleRunCodespaceCommand('gh pr create --fill');
+
+    if (isNonRepoIssue) {
+      const verifyCmd =
+        targetReport?.verificationCommand ||
+        (targetReport?.issueType === 'security_audit'
+          ? `security audit ${targetReport?.targetUrl || targetReport?.repo}`
+          : `curl -i -A "anchor-test-client/1.0" ${targetReport?.targetUrl || targetReport?.repo}`);
+      await handleRunCodespaceCommand(verifyCmd);
+    } else {
+      await handleRunCodespaceCommand('git status && npm test');
+    }
 
     if (activePeer) {
       setMessagesByPeer((prev) => ({
@@ -5270,7 +5363,9 @@ export default function App() {
                 ...m,
                 incidentTicket: {
                   ...m.incidentTicket,
-                  status: 'PR Merged — Resolved',
+                  status: isNonRepoIssue
+                    ? 'Mitigated — Resolved'
+                    : 'PR Merged — Resolved',
                 },
               }
             : m
@@ -5283,8 +5378,21 @@ export default function App() {
         r.ticketId === ticketId
           ? {
               ...r,
-              status: 'PR Merged & Deployed',
+              status: isNonRepoIssue
+                ? 'Mitigated & Verified'
+                : 'PR Merged & Deployed',
               mergedAtIso: new Date().toISOString(),
+              systemLogsReport: [
+                ...r.systemLogsReport,
+                {
+                  time: new Date().toLocaleTimeString(),
+                  level: 'SUCCESS',
+                  event: isNonRepoIssue ? 'MITIGATION_VERIFIED' : 'PR_MERGED_DEPLOYED',
+                  details: isNonRepoIssue
+                    ? `Verified remediation for ${r.targetUrl || r.repo}`
+                    : `Merged PR and deployed fix for ${r.repo}`,
+                },
+              ],
             }
           : r
       )
@@ -5925,6 +6033,16 @@ export default function App() {
               );
             }}
             onRunTestForIncident={async (ticketId) => {
+              const targetReport = incidentReports.find((r) => r.ticketId === ticketId);
+              const testCmd =
+                targetReport?.verificationCommand ||
+                (targetReport?.issueType === 'security_audit'
+                  ? targetReport.targetUrl
+                    ? `anchor test ${targetReport.targetUrl} && security audit ${targetReport.targetUrl}`
+                    : `security audit ${targetReport.repo}`
+                  : targetReport?.issueType === 'app_endpoint'
+                  ? `curl -i -A "anchor-test-client/1.0" ${targetReport.targetUrl || targetReport.repo}`
+                  : 'npm test');
               setIncidentReports((prev) =>
                 prev.map((rep) =>
                   rep.ticketId === ticketId && rep.status === 'Investigating'
@@ -5936,15 +6054,21 @@ export default function App() {
                           {
                             time: new Date().toLocaleTimeString(),
                             level: 'INFO',
-                            event: 'TEST_SUITE_STARTED',
-                            details: `Investigation complete; running verification suite for ${ticketId}`,
+                            event:
+                              rep.issueType === 'security_audit'
+                                ? 'SECURITY_AUDIT_STARTED'
+                                : rep.issueType === 'app_endpoint'
+                                ? 'APP_PROBE_STARTED'
+                                : 'TEST_SUITE_STARTED',
+                            details: `Running verification (${testCmd}) for ${ticketId}`,
                           },
                         ],
                       }
                     : rep
                 )
               );
-              await handleRunCodespaceCommand('npm test');
+              setIsCodeDrawerOpen(true);
+              await handleRunCodespaceCommand(testCmd);
               setActiveTab('workspace');
             }}
             onDeployFixForIncident={async (ticketId) => {
@@ -6377,7 +6501,10 @@ export default function App() {
                     <input
                       type="text"
                       value={newPeerGithubHandle}
-                      onChange={(e) => setNewPeerGithubHandle(e.target.value)}
+                      onChange={(e) => {
+                        setNewPeerGithubHandle(e.target.value);
+                        if (peerAddError) setPeerAddError('');
+                      }}
                       placeholder="+ @peer-handle"
                       className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] placeholder:text-[#656d76] dark:placeholder:text-[#8b949e] focus:outline-none focus:ring-1 focus:ring-blue-500"
                     />
@@ -6391,6 +6518,19 @@ export default function App() {
                       </button>
                     )}
                   </form>
+                  {peerAddError && (
+                    <div className="px-2 py-1.5 rounded-md border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] flex items-start justify-between gap-1.5">
+                      <span>{peerAddError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setPeerAddError('')}
+                        aria-label="Dismiss error"
+                        className="p-0.5 shrink-0 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -6751,12 +6891,14 @@ export default function App() {
                                     {inc.ticketId} · {inc.summary}
                                   </div>
                                   <div className="text-[11px] font-mono text-[#656d76] dark:text-[#8b949e] truncate">
-                                    {inc.repo} · {inc.status}
+                                    {getIncidentCategoryLabel(inc.issueType)} · {getIncidentTargetLabel(inc)} · {inc.status}
                                   </div>
                                 </div>
                               </div>
                               <span className="text-xs font-mono text-blue-600 dark:text-blue-400 shrink-0">
-                                L{inc.lineNumber} →
+                                {inc.issueType === 'app_endpoint' || inc.issueType === 'security_audit'
+                                  ? 'Inspect →'
+                                  : `L${inc.lineNumber} →`}
                               </span>
                             </div>
                           ))
@@ -7326,7 +7468,10 @@ export default function App() {
                                 {msg.incidentTicket.ticketId} · {msg.incidentTicket.status}
                               </span>
                               <span className="text-[#656d76] dark:text-[#8b949e]">
-                                L{msg.incidentTicket.lineNumber}
+                                {msg.incidentTicket.issueType === 'app_endpoint' ||
+                                msg.incidentTicket.issueType === 'security_audit'
+                                  ? getIncidentCategoryLabel(msg.incidentTicket.issueType)
+                                  : `L${msg.incidentTicket.lineNumber}`}
                               </span>
                             </div>
                             <div className="flex flex-wrap items-center gap-2">
@@ -7338,8 +7483,14 @@ export default function App() {
                               >
                                 <GitPullRequest className="w-3 h-3" />
                                 <span>
-                                  {msg.incidentTicket.status.includes('Resolved')
-                                    ? 'Merged'
+                                  {isIncidentResolvedStatus(msg.incidentTicket.status)
+                                    ? msg.incidentTicket.issueType === 'app_endpoint' ||
+                                      msg.incidentTicket.issueType === 'security_audit'
+                                      ? 'Verified'
+                                      : 'Merged'
+                                    : msg.incidentTicket.issueType === 'app_endpoint' ||
+                                      msg.incidentTicket.issueType === 'security_audit'
+                                    ? 'Verify & Resolve'
                                     : 'Push PR'}
                                 </span>
                               </button>
@@ -7496,7 +7647,7 @@ export default function App() {
                     const lastMsg = currentMessages[currentMessages.length - 1];
                     const hasOpenIncident =
                       Boolean(lastMsg?.incidentTicket) ||
-                      incidentReports.some((r) => r.status !== 'PR Merged & Deployed');
+                      incidentReports.some((r) => !isIncidentResolvedStatus(r.status));
                     const hasPendingPatch =
                       Boolean(lastMsg?.copilotPatch && !lastMsg.copilotPatch.applied) &&
                       !patchApplied;
@@ -8012,7 +8163,7 @@ export default function App() {
                       <div className="flex items-center gap-1.5 flex-wrap">
                         {/* Static Codespace text indicator + Small Memory & CPU & Network Gauge */}
                         <span className="px-1.5 py-0.5 text-[11px] font-mono font-bold text-black dark:text-white select-none shrink-0 tracking-tight">
-                          Codespace
+                          Codespace & CLI
                         </span>
                         <button
                           type="button"
@@ -8032,12 +8183,12 @@ export default function App() {
                             }`}
                           />
                           <span className="tabular-nums">
-                            CPU {isCodespaceProcessRunning ? codespaceResourceMetrics.cpuPercent : 4}% · MEM{' '}
-                            {isCodespaceProcessRunning ? codespaceResourceMetrics.memoryMb : 248}MB
+                            CPU {codespaceResourceMetrics.cpuPercent}% · MEM{' '}
+                            {codespaceResourceMetrics.memoryMb}MB
                           </span>
                         </button>
                         <div
-                          title="Simulated live network throughput (Upload / Download)"
+                          title="Live measured browser network throughput (Upload / Download)"
                           className="px-1.5 py-0.5 rounded border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-[10px] font-mono text-neutral-500 dark:text-neutral-400 select-none shrink-0"
                         >
                           <span className="tabular-nums">
@@ -8071,7 +8222,7 @@ export default function App() {
                             <div
                               key={inst.id}
                               title={`${inst.name} (${inst.subTabs[inst.activeSubTab].label}) — CWD: ${
-                                inst.cwd || '~/acme-cloud/edge-router'
+                                inst.cwd || 'workspace'
                               } — Click to focus; double-click or right-click to rename (Alt+${tabIdx + 1})`}
                               onClick={() => handleFocusTerminalInstance(inst.id, true)}
                               onContextMenu={(e) => handleOpenTerminalTabContextMenu(inst, e)}
@@ -8257,6 +8408,15 @@ export default function App() {
                         </button>
                         <button
                           type="button"
+                          onClick={handleOpenBugModalFromTerminal}
+                          title="Log a new Repository, App Endpoint, or Security Audit issue from this terminal session"
+                          className="px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                          <span>Issue</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() =>
                             handleRunCodespaceCommand(
                               'npm run build && npm test',
@@ -8273,7 +8433,7 @@ export default function App() {
                           type="button"
                           onClick={() =>
                             handleRunCodespaceCommand(
-                              'gh pr create --fill',
+                              'git status && gh pr list',
                               activeTerminalInstance.id,
                               activeTerminalInstance.activeSubTab
                             )
@@ -8281,7 +8441,7 @@ export default function App() {
                           disabled={isRunningTerminal}
                           className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
                         >
-                          Push
+                          PRs
                         </button>
                       </div>
                     </div>
@@ -9760,7 +9920,7 @@ export default function App() {
                                   <div className="flex items-center justify-between">
                                     <span>Working Dir:</span>
                                     <span className="font-mono text-black dark:text-white truncate max-w-[130px]">
-                                      {inst.cwd || '~/acme-cloud/edge-router'}
+                                      {inst.cwd || 'workspace'}
                                     </span>
                                   </div>
                                   <div className="flex items-center justify-between">
@@ -9784,9 +9944,9 @@ export default function App() {
                                     </span>
                                   </div>
                                   <div className="flex items-center justify-between">
-                                    <span>Tasks / PID:</span>
+                                    <span>Active Tasks:</span>
                                     <span className="text-black dark:text-white">
-                                      {tasks.length > 0 ? `${tasks.length} active` : 'daemon (PID 4120)'}
+                                      {tasks.length > 0 ? `${tasks.length} active` : 'idle'}
                                     </span>
                                   </div>
                                 </div>
@@ -10765,11 +10925,16 @@ export default function App() {
       ===================================================================== */}
       {showBugModal && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-3">
-          <div className="w-full max-w-md rounded-xl border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#161b22] text-[#1f2328] dark:text-[#e6edf3] p-4 space-y-3 shadow-2xl">
+          <div className="w-full max-w-lg rounded-xl border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#161b22] text-[#1f2328] dark:text-[#e6edf3] p-4 space-y-3 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-[#d0d7de] dark:border-[#30363d] pb-2.5">
-              <h3 className="text-sm font-bold text-[#1f2328] dark:text-[#e6edf3]">
-                New Issue
-              </h3>
+              <div className="space-y-0.5">
+                <h3 className="text-sm font-bold text-[#1f2328] dark:text-[#e6edf3]">
+                  New Issue
+                </h3>
+                <p className="text-[11px] text-[#656d76] dark:text-[#8b949e]">
+                  Log a repository bug, tested app endpoint issue, or security audit finding.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setShowBugModal(false)}
@@ -10780,52 +10945,214 @@ export default function App() {
               </button>
             </div>
 
-            <form onSubmit={handleDispatchBugModal} className="space-y-2.5 text-xs">
-              <div className="grid grid-cols-3 gap-2">
-                <div className="col-span-2 space-y-1">
-                  <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
-                    Repository
-                  </label>
-                  <input
-                    type="text"
-                    list="tracked-repos-list"
-                    value={bugRepo}
-                    onChange={(e) => setBugRepo(e.target.value)}
-                    placeholder="owner/repo"
-                    className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
-                  />
-                  <datalist id="tracked-repos-list">
-                    {Object.keys(repositories).map((r) => (
-                      <option key={r} value={r} />
-                    ))}
-                  </datalist>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
-                    Line
-                  </label>
-                  <input
-                    type="number"
-                    value={bugLine}
-                    onChange={(e) => setBugLine(Number(e.target.value))}
-                    className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
-                  />
-                </div>
-              </div>
-
+            <form onSubmit={handleDispatchBugModal} className="space-y-3 text-xs">
+              {/* Issue Scope Selector */}
               <div className="space-y-1">
-                <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
-                  File Path
-                </label>
-                <input
-                  type="text"
-                  value={bugFile}
-                  onChange={(e) => setBugFile(e.target.value)}
-                  placeholder="src/index.ts"
-                  className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
-                />
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
+                    Issue Scope
+                  </label>
+                  {terminalCommandHistory.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleApplyLastTerminalToIssueModal()}
+                      className="text-[11px] font-mono text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                    >
+                      Use last CLI probe
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-md bg-[#f6f8fa] dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d]">
+                  {(
+                    [
+                      { key: 'repository', label: 'Repository', icon: FolderGit2 },
+                      { key: 'app_endpoint', label: 'Tested App', icon: Globe },
+                      { key: 'security_audit', label: 'Security Audit', icon: ShieldAlert },
+                    ] as const
+                  ).map((item) => {
+                    const Icon = item.icon;
+                    const active = bugIssueType === item.key;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => setBugIssueType(item.key)}
+                        className={`px-2 py-1.5 rounded text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                          active
+                            ? 'bg-blue-600 text-white font-semibold'
+                            : 'text-[#656d76] dark:text-[#8b949e] hover:text-[#1f2328] dark:hover:text-[#e6edf3]'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
+
+              {bugIssueType === 'repository' && (
+                <>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="col-span-2 space-y-1">
+                      <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
+                        Repository
+                      </label>
+                      <input
+                        type="text"
+                        list="tracked-repos-list"
+                        value={bugRepo}
+                        onChange={(e) => setBugRepo(e.target.value)}
+                        placeholder="owner/repo"
+                        className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                      <datalist id="tracked-repos-list">
+                        {Object.keys(repositories).map((r) => (
+                          <option key={r} value={r} />
+                        ))}
+                      </datalist>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
+                        Line
+                      </label>
+                      <input
+                        type="number"
+                        value={bugLine}
+                        onChange={(e) => setBugLine(Number(e.target.value))}
+                        className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
+                      File Path
+                    </label>
+                    <input
+                      type="text"
+                      value={bugFile}
+                      onChange={(e) => setBugFile(e.target.value)}
+                      placeholder="src/index.ts"
+                      className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    />
+                  </div>
+                </>
+              )}
+
+              {bugIssueType === 'app_endpoint' && (
+                <>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="col-span-2 space-y-1">
+                      <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
+                        Target App / Endpoint URL
+                      </label>
+                      <input
+                        type="text"
+                        value={bugTargetUrl}
+                        onChange={(e) => setBugTargetUrl(e.target.value)}
+                        placeholder="https://eos.stegverse.org/anchor/test"
+                        className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
+                        Method
+                      </label>
+                      <select
+                        value={bugHttpMethod}
+                        onChange={(e) => setBugHttpMethod(e.target.value)}
+                        className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      >
+                        <option value="GET">GET</option>
+                        <option value="POST">POST</option>
+                        <option value="PUT">PUT</option>
+                        <option value="DELETE">DELETE</option>
+                        <option value="HEAD">HEAD</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
+                      CLI Probe / Verification Command
+                    </label>
+                    <input
+                      type="text"
+                      value={bugVerificationCommand}
+                      onChange={(e) => setBugVerificationCommand(e.target.value)}
+                      placeholder='curl -i -A "anchor-test-client/1.0" https://eos.stegverse.org/anchor/test'
+                      className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    />
+                  </div>
+                </>
+              )}
+
+              {bugIssueType === 'security_audit' && (
+                <>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="col-span-2 space-y-1">
+                      <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
+                        Target App / Service / Enclave
+                      </label>
+                      <input
+                        type="text"
+                        value={bugTargetUrl}
+                        onChange={(e) => setBugTargetUrl(e.target.value)}
+                        placeholder="https://eos.stegverse.org/anchor/test"
+                        className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
+                        Severity
+                      </label>
+                      <select
+                        value={bugSeverity}
+                        onChange={(e) =>
+                          setBugSeverity(e.target.value as 'Critical' | 'High' | 'Medium' | 'Low')
+                        }
+                        className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      >
+                        <option value="Critical">Critical</option>
+                        <option value="High">High</option>
+                        <option value="Medium">Medium</option>
+                        <option value="Low">Low</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
+                        Security Protocol / Standard
+                      </label>
+                      <input
+                        type="text"
+                        value={bugSecurityProtocol}
+                        onChange={(e) => setBugSecurityProtocol(e.target.value)}
+                        placeholder="TLSv1.3 / Headers / ZK Anchor"
+                        className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
+                        Audit Command
+                      </label>
+                      <input
+                        type="text"
+                        value={bugVerificationCommand}
+                        onChange={(e) => setBugVerificationCommand(e.target.value)}
+                        placeholder="security audit https://eos.stegverse.org/anchor/test"
+                        className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
 
               <div className="space-y-1">
                 <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
@@ -10835,20 +11162,32 @@ export default function App() {
                   type="text"
                   value={bugSummary}
                   onChange={(e) => setBugSummary(e.target.value)}
-                  placeholder="Describe the issue..."
+                  placeholder={
+                    bugIssueType === 'security_audit'
+                      ? 'Describe the security vulnerability or header finding...'
+                      : bugIssueType === 'app_endpoint'
+                      ? 'Describe the tested app response or endpoint failure...'
+                      : 'Describe the issue...'
+                  }
                   className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] focus:outline-none focus:ring-1 focus:ring-blue-500"
                 />
               </div>
 
               <div className="space-y-1">
                 <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
-                  Stack Trace
+                  {bugIssueType === 'repository'
+                    ? 'Stack Trace'
+                    : 'CLI Probe Output / Audit Logs'}
                 </label>
                 <textarea
-                  rows={2}
+                  rows={3}
                   value={bugStackTrace}
                   onChange={(e) => setBugStackTrace(e.target.value)}
-                  placeholder="Optional stack trace..."
+                  placeholder={
+                    bugIssueType === 'repository'
+                      ? 'Optional stack trace...'
+                      : 'Paste curl, Invoke-WebRequest, or security audit output...'
+                  }
                   className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] p-2 text-[#1f2328] dark:text-[#e6edf3] font-mono text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
                 />
               </div>

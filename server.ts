@@ -2,10 +2,19 @@ import express, { Request, Response, NextFunction } from 'express';
 import { createServer as createHttpServer } from 'http';
 import { Server as SocketIOServer } from 'socket.io';
 import path from 'path';
+import os from 'os';
+import fs from 'fs';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import crypto from 'crypto';
+import dns from 'dns';
+import net from 'net';
+import tls from 'tls';
 import dotenv from 'dotenv';
 import nodemailer, { type Transporter } from 'nodemailer';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+
+const execFileAsync = promisify(execFile);
 
 dotenv.config();
 
@@ -77,6 +86,12 @@ export interface IncidentRecord {
   id: string;
   ticketId: string;
   reporterHandle: string;
+  issueType?: 'repository' | 'app_endpoint' | 'security_audit';
+  targetUrl?: string;
+  httpMethod?: string;
+  severity?: 'Critical' | 'High' | 'Medium' | 'Low';
+  securityProtocol?: string;
+  verificationCommand?: string;
   targetRepo: string;
   branch: string;
   filePath: string;
@@ -158,6 +173,9 @@ const ALL_NERVE_ECOSYSTEM_SCOPES: string[] = [
   'ansi.color_schemes',
   'explorer.tree',
   'codespaces.exec',
+  'codespaces.http_probe',
+  'codespaces.tls_inspect',
+  'codespaces.security_audit',
   'codespaces.multi_terminal',
   'codespaces.split_terminal',
   'codespaces.macros',
@@ -183,6 +201,7 @@ const ALL_NERVE_ECOSYSTEM_SCOPES: string[] = [
   'shark.chatbox_guide',
   'shark.multi_turn',
   'incidents.dispatch',
+  'incidents.multi_scope_dispatch',
   'incidents.ai_log_triage',
   'incidents.line_numbered_log_triage',
   'incidents.d3_pipeline',
@@ -704,7 +723,7 @@ app.post('/api/v1/integration/request-access', async (req, res) => {
   }
 
   const pType: 'user' | 'third-party' = providerType === 'third-party' ? 'third-party' : 'user';
-  const code = String(Math.floor(100000 + Math.random() * 900000));
+  const code = String(crypto.randomInt(100000, 1000000));
   const sessionToken = `int_sess_${crypto.randomBytes(12).toString('hex')}`;
 
   const isPasswordSignIn = Boolean(password && String(password).trim().length >= 4);
@@ -1019,26 +1038,25 @@ app.post('/api/v1/terminal/export-logs', authenticateApiKey, (req, res) => {
   });
 });
 
-app.post('/api/v1/incidents/triage-logs', authenticateApiKey, (req, res) => {
+app.post('/api/v1/incidents/triage-logs', authenticateApiKey, async (req, res) => {
   const {
-    ticketId = 'INC-709',
-    repo = 'owner/repository',
+    ticketId = 'INC-001',
+    repo = 'workspace',
     branch = 'main',
-    filePath = 'src/index.ts',
-    lineNumber = 42,
-    failureLogs = [
-      'Error: ERR_STREAM_WRITE_AFTER_END at src/index.ts:42',
-      'Process completed with exit code 1.',
-    ],
+    targetUrl = '',
+    filePath = '',
+    lineNumber,
+    failureLogs = [],
   } = req.body || {};
 
-  const numberedLogs = (Array.isArray(failureLogs) ? failureLogs : [])
+  const numberedLogs = (Array.isArray(failureLogs) ? failureLogs : [failureLogs])
+    .filter((b) => b !== null && b !== undefined && String(b).length > 0)
     .flatMap((block) => String(block).split('\n'))
     .map((line, idx) => {
       // eslint-disable-next-line no-control-regex
       const clean = line.replace(/\x1b\[[0-9;]*m/g, '');
       const logLineNum = idx + 1;
-      const isError = /\b(err|error|fail|failed|fatal|exception)\b/i.test(clean);
+      const isError = /\b(err|error|fail|failed|fatal|exception|timeout|refused|blocked|denied)\b/i.test(clean);
       return {
         lineNumber: logLineNum,
         reference: `[${ticketId}:logs#L${logLineNum}]`,
@@ -1048,44 +1066,142 @@ app.post('/api/v1/incidents/triage-logs', authenticateApiKey, (req, res) => {
     });
 
   const referencedErrorLines = numberedLogs.filter((l) => l.isError).map((l) => l.lineNumber);
+  const errorTexts = numberedLogs.filter((l) => l.isError).map((l) => l.text);
+
+  let rootCauseAnalysis = '';
+  let suggestedPatch = '';
+  let triageSource = 'log_parser';
+
+  const ai = getGenAIClient();
+  if (ai && numberedLogs.length > 0) {
+    try {
+      const prompt = [
+        `Triage this incident based ONLY on the observed output below (do not invent files or metrics):`,
+        `Ticket: ${ticketId} | Target: ${targetUrl || repo} (${branch})${filePath ? ` | File: ${filePath}` : ''}`,
+        `Logs:\n${numberedLogs.map((l) => `L${l.lineNumber}: ${l.text}`).join('\n').slice(0, 6000)}`,
+      ].join('\n\n');
+      const { response } = await generateWithFailover(ai, {
+        contents: prompt,
+        timeoutMs: 8000,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              rootCauseAnalysis: { type: Type.STRING },
+              suggestedPatch: { type: Type.STRING },
+            },
+            required: ['rootCauseAnalysis', 'suggestedPatch'],
+          },
+        },
+      });
+      const parsed = JSON.parse((response.text || '{}').trim().replace(/^```json\s*/i, '').replace(/```$/i, '').trim());
+      if (parsed.rootCauseAnalysis) {
+        rootCauseAnalysis = String(parsed.rootCauseAnalysis);
+        suggestedPatch = String(parsed.suggestedPatch || '');
+        triageSource = 'gemini_live';
+      }
+    } catch {
+      // Fall through to deterministic real log parsing below
+    }
+  }
+
+  if (!rootCauseAnalysis) {
+    if (numberedLogs.length === 0) {
+      rootCauseAnalysis = `No failure logs were supplied for ${ticketId} (${targetUrl || repo}). Run a live check or paste console output to diagnose.`;
+    } else if (referencedErrorLines.length > 0) {
+      rootCauseAnalysis = `Observed ${referencedErrorLines.length} failure indicator line(s) at L${referencedErrorLines.join(', L')} on ${targetUrl || repo}: "${errorTexts[0]}"`;
+    } else {
+      rootCauseAnalysis = `Parsed ${numberedLogs.length} log line(s) for ${targetUrl || repo}; no explicit error keywords matched.`;
+    }
+  }
 
   res.json({
     protocol: 'nerve.incidents.triage_logs.v1',
     status: 'TRIAGED',
+    triageSource,
     ticketId,
     repo,
     branch,
-    filePath,
-    lineNumber: Number(lineNumber) || 42,
-    confidence: '98.4%',
+    ...(targetUrl ? { targetUrl } : {}),
+    ...(filePath ? { filePath } : {}),
+    ...(lineNumber !== undefined ? { lineNumber: Number(lineNumber) } : {}),
     referencedErrorLines,
     numberedLogs,
-    rootCauseAnalysis: `Detected unhandled stream write exception on log line${
-      referencedErrorLines.length ? `s L${referencedErrorLines.join(', L')}` : ' L1'
-    } targeting ${filePath}:${lineNumber}.`,
-    suggestedPatch: `@@ -${lineNumber},2 +${lineNumber},5 @@\n+ if (!stream || stream.destroyed || !stream.writable) {\n+   return { dropped: true, reason: 'STREAM_CLOSED' };\n+ }`,
+    rootCauseAnalysis,
+    ...(suggestedPatch ? { suggestedPatch } : {}),
     timestamp: new Date().toISOString(),
   });
 });
 
-app.post('/api/v1/pull-requests/diff', authenticateApiKey, (req, res) => {
+app.post('/api/v1/pull-requests/diff', authenticateApiKey, async (req, res) => {
   const {
-    ticketId = 'INC-709',
-    repo = 'owner/repository',
-    branch = 'patch/inc-709',
-    filePath = 'src/proxy/stream-handler.ts',
+    ticketId = '',
+    repo = '',
+    branch = 'main',
+    filePath = '',
+    githubToken: bodyGithubToken = '',
   } = req.body || {};
+
+  const githubToken =
+    (req.headers['x-github-token'] as string) || String(bodyGithubToken || '').trim() || undefined;
+  const cleanRepo = String(repo).trim();
+  const cleanBranch = String(branch || 'main').trim();
+  let unifiedDiff = '';
+
+  if (cleanRepo && cleanRepo !== 'workspace' && cleanRepo.includes('/')) {
+    const ghHeaders: Record<string, string> = {
+      Accept: 'application/vnd.github.diff',
+      'User-Agent': 'Nerve-Work-Surface',
+    };
+    if (githubToken) ghHeaders.Authorization = `Bearer ${githubToken}`;
+    const diffRes = await fetch(
+      `https://api.github.com/repos/${cleanRepo}/commits/${encodeURIComponent(cleanBranch)}`,
+      { headers: ghHeaders }
+    );
+    if (!diffRes.ok) {
+      return res.status(diffRes.status).json({
+        protocol: 'nerve.pull_requests.diff.v1',
+        error: 'GITHUB_DIFF_UNAVAILABLE',
+        message: `GitHub API returned HTTP ${diffRes.status} for ${cleanRepo}@${cleanBranch}.`,
+        repo: cleanRepo,
+        branch: cleanBranch,
+      });
+    }
+    unifiedDiff = (await diffRes.text()).slice(0, 65536);
+  } else if (!isVercelRuntime && fs.existsSync(path.join(process.cwd(), '.git'))) {
+    try {
+      const { stdout } = await execFileAsync('git', ['diff', 'HEAD'], { cwd: process.cwd(), timeout: 8000 });
+      unifiedDiff = stdout.slice(0, 65536);
+    } catch (err: any) {
+      return res.status(500).json({
+        protocol: 'nerve.pull_requests.diff.v1',
+        error: 'LOCAL_GIT_DIFF_FAILED',
+        message: err?.message || 'Unable to compute local git diff.',
+      });
+    }
+  } else {
+    return res.status(400).json({
+      protocol: 'nerve.pull_requests.diff.v1',
+      error: 'MISSING_REPOSITORY',
+      message: 'Provide a valid GitHub owner/repo and branch to fetch a real unified diff.',
+    });
+  }
+
+  const diffLines = unifiedDiff.split('\n');
+  const additions = diffLines.filter((l) => l.startsWith('+') && !l.startsWith('+++')).length;
+  const deletions = diffLines.filter((l) => l.startsWith('-') && !l.startsWith('---')).length;
 
   res.json({
     protocol: 'nerve.pull_requests.diff.v1',
     status: 'READY',
-    ticketId,
-    repo,
-    branch,
-    filePath,
-    additions: 4,
-    deletions: 1,
-    unifiedDiff: `@@ -140,3 +140,6 @@\n- responseStream.flushHeaders();\n+ if (!responseStream || responseStream.destroyed) return;\n+ responseStream.flushHeaders();`,
+    ...(ticketId ? { ticketId } : {}),
+    repo: cleanRepo || 'workspace',
+    branch: cleanBranch,
+    ...(filePath ? { filePath } : {}),
+    additions,
+    deletions,
+    unifiedDiff: unifiedDiff || 'No uncommitted diff in working tree.',
     timestamp: new Date().toISOString(),
   });
 });
@@ -1453,7 +1569,17 @@ app.post('/api/v1/p2p/channel-control', authenticateApiKey, (req, res) => {
   );
 });
 
-app.post('/api/v1/engine/call', authenticateApiKey, (req, res) => {
+let evaluateCodespaceCommandPipeline:
+  | ((opts: {
+      command: string;
+      repo?: string;
+      branch?: string;
+      targetUrl?: string;
+      githubToken?: string;
+    }) => Promise<{ output: string; exitCode: number }>)
+  | null = null;
+
+app.post('/api/v1/engine/call', authenticateApiKey, async (req, res) => {
   const {
     engine = 'syntax',
     action = 'execute',
@@ -1484,28 +1610,54 @@ app.post('/api/v1/engine/call', authenticateApiKey, (req, res) => {
       };
       break;
     case 'syntax': {
-      const rawText = String(payload.text || 'owner/repository#main/src/index.ts:L42');
+      const rawText = String(payload.text || 'vitejs/vite#main/package.json:L1');
       result = {
         rawText,
         parsedCoordinates: {
-          repo: payload.repo || 'owner/repository',
+          repo: payload.repo || 'vitejs/vite',
           branch: payload.branch || 'main',
-          filePath: payload.filePath || 'src/index.ts',
-          lineNumber: Number(payload.lineNumber || 42),
+          filePath: payload.filePath || 'package.json',
+          lineNumber: Number(payload.lineNumber || 1),
         },
         deepLinkReady: true,
       };
       break;
     }
-    case 'codespaces':
-      result = {
-        command: payload.command || 'npm test',
-        repo: payload.repo || 'owner/repository',
-        exitCode: 0,
-        status: 'PASSED',
-        output: '✓ Third-party remote execution completed in 420ms (0 errors)',
-      };
+    case 'codespaces': {
+      const cmdToRun = String(payload.command || 'ps').trim();
+      const targetRepo = String(payload.repo || 'workspace').trim();
+      const targetBranch = String(payload.branch || 'main').trim();
+      const targetUrl = String(payload.targetUrl || '').trim();
+      const githubToken =
+        (req.headers['x-github-token'] as string) || String(payload.githubToken || '').trim() || undefined;
+      if (evaluateCodespaceCommandPipeline) {
+        const execRes = await evaluateCodespaceCommandPipeline({
+          command: cmdToRun,
+          repo: targetRepo,
+          branch: targetBranch,
+          targetUrl,
+          githubToken,
+        });
+        result = {
+          command: cmdToRun,
+          repo: targetRepo,
+          branch: targetBranch,
+          exitCode: execRes.exitCode,
+          status: execRes.exitCode === 0 ? 'PASSED' : 'FAILED',
+          output: execRes.output,
+          telemetry: getRealRuntimeTelemetry(),
+        };
+      } else {
+        result = {
+          command: cmdToRun,
+          repo: targetRepo,
+          exitCode: 1,
+          status: 'UNAVAILABLE',
+          output: 'Execution pipeline is initializing.',
+        };
+      }
       break;
+    }
     case 'copilot':
     case 'nerve_shark':
     case 'shark':
@@ -1525,11 +1677,10 @@ app.post('/api/v1/engine/call', authenticateApiKey, (req, res) => {
         abortControllerSupported: true,
         geminiKeyConfigured: geminiConfigured,
         supportedGeminiKeyPrefixes: ['AQ.', 'AIza'],
-        repo: payload.repo || 'owner/repository',
+        repo: payload.repo || 'vitejs/vite',
         summary:
           payload.prompt ||
-          'Nerve Shark is ready in dual-mode: ask how to use Nerve, set up Integration keys/SSH, or request a code review and patch.',
-        confidence: 0.98,
+          'Nerve Shark is ready in dual-mode: ask how to use Nerve, set up Integration keys/SSH, audit endpoints, or request a code review and patch.',
       };
       break;
     }
@@ -1800,15 +1951,24 @@ app.post('/api/v1/engine/call', authenticateApiKey, (req, res) => {
       };
       break;
     }
-    case 'incidents':
+    case 'incidents': {
+      const genTicketId = String(payload.ticketId || `INC-${crypto.randomInt(1000, 9999)}`);
+      const genTargetRepo = String(payload.targetRepo || payload.repo || payload.targetUrl || 'workspace');
+      const issueType =
+        payload.issueType === 'app_endpoint' || payload.issueType === 'security_audit'
+          ? payload.issueType
+          : 'repository';
       result = {
-        ticketId: `INC-${Math.floor(700 + Math.random() * 290)}`,
-        targetRepo: payload.targetRepo || payload.repo || 'owner/repository',
-        status: 'Triaged',
-        pipelineStages: ['Bug Reported', 'Triaged', 'In Progress', 'PR Open', 'PR Merged'],
+        ticketId: genTicketId,
+        issueType,
+        targetRepo: genTargetRepo,
+        ...(payload.targetUrl ? { targetUrl: payload.targetUrl } : {}),
+        status: 'Open',
+        pipelineStages: ['Issue Reported', 'Triaged', 'In Progress', 'PR Open', 'PR Merged'],
         dispatchedToMaintainer: true,
       };
       break;
+    }
     default:
       result = {
         engine: engineId,
@@ -2277,41 +2437,11 @@ export interface GitHubSshKeyRecord {
 
 const GITHUB_SSH_KEYS_STORE = new Map<number, GitHubSshKeyRecord>();
 
-function seedGitHubSshKeysStore() {
-  const initialKeys: GitHubSshKeyRecord[] = [
-    {
-      id: 9812401,
-      title: 'Personal MacBook Pro (ed25519)',
-      key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH8qB24rXlZ9pQ9Z8g7eYf6m5l4k3j2h1g0f9e8d7c6b nervep2p@gmail.com',
-      fingerprint: 'SHA256:d8Q+03h7ZpQ9Z8g7eYf6m5l4k3j2h1g0f9e8d7c6b4a',
-      verified: true,
-      read_only: false,
-      created_at: new Date(Date.now() - 14 * 86400000).toISOString(),
-      url: 'https://api.github.com/user/keys/9812401',
-    },
-    {
-      id: 9812402,
-      title: 'CI/CD Deploy Runner Key (rsa)',
-      key: 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQDc9z7xP1q2 nerve-runner@github-actions',
-      fingerprint: 'SHA256:Wk3a98lZ7f6m5l4k3j2h1g0f9e8d7c6b4a2pQ9Z8g7e',
-      verified: true,
-      read_only: true,
-      created_at: new Date(Date.now() - 3 * 86400000).toISOString(),
-      url: 'https://api.github.com/user/keys/9812402',
-    },
-  ];
-  for (const k of initialKeys) {
-    GITHUB_SSH_KEYS_STORE.set(k.id, k);
-  }
-}
-seedGitHubSshKeysStore();
-
-// List GitHub SSH Keys: Fetches from GitHub API (or fallback store)
+// List GitHub SSH Keys: Queries real GitHub API (/user/keys with token or /users/:username/keys publicly)
 app.get('/api/v1/github/ssh-keys', authenticateApiKey, async (req, res) => {
-  const username = String(req.query.username || '').trim();
+  const username = String(req.query.username || '').trim().replace(/^@/, '');
   const githubToken = (req.headers['x-github-token'] as string) || String(req.query.githubToken || '').trim();
 
-  // If a real GitHub token is provided, fetch user's real keys from GitHub API
   if (githubToken) {
     try {
       const ghRes = await fetch('https://api.github.com/user/keys', {
@@ -2321,31 +2451,43 @@ app.get('/api/v1/github/ssh-keys', authenticateApiKey, async (req, res) => {
           'User-Agent': 'Nerve-Work-Surface',
         },
       });
-      if (ghRes.ok) {
-        const ghKeys = await ghRes.json();
-        if (Array.isArray(ghKeys)) {
-          return res.json({
-            protocol: 'nerve.github.ssh_keys.v1',
-            source: 'github_api',
-            keys: ghKeys.map((k: any) => ({
-              id: Number(k.id),
-              title: String(k.title || 'GitHub SSH Key'),
-              key: String(k.key || ''),
-              fingerprint: String(k.fingerprint || `SHA256:${crypto.createHash('sha256').update(String(k.key || '')).digest('base64').replace(/=+$/, '')}`),
-              verified: Boolean(k.verified ?? true),
-              read_only: Boolean(k.read_only ?? false),
-              created_at: String(k.created_at || new Date().toISOString()),
-              url: String(k.url || `https://api.github.com/user/keys/${k.id}`),
-            })),
-          });
-        }
+      if (!ghRes.ok) {
+        const errBody: any = await ghRes.json().catch(() => ({}));
+        return res.status(ghRes.status).json({
+          protocol: 'nerve.github.ssh_keys.v1',
+          error: 'GITHUB_API_ERROR',
+          message: errBody?.message || `GitHub API returned HTTP ${ghRes.status}`,
+        });
       }
-    } catch {
-      // Fallback to store below
+      const ghKeys = await ghRes.json();
+      if (Array.isArray(ghKeys)) {
+        return res.json({
+          protocol: 'nerve.github.ssh_keys.v1',
+          source: 'github_api',
+          keys: ghKeys.map((k: any) => ({
+            id: Number(k.id),
+            title: String(k.title || 'GitHub SSH Key'),
+            key: String(k.key || ''),
+            fingerprint: String(
+              k.fingerprint ||
+                `SHA256:${crypto.createHash('sha256').update(String(k.key || '')).digest('base64').replace(/=+$/, '')}`
+            ),
+            verified: Boolean(k.verified ?? true),
+            read_only: Boolean(k.read_only ?? false),
+            created_at: String(k.created_at || new Date().toISOString()),
+            url: String(k.url || `https://api.github.com/user/keys/${k.id}`),
+          })),
+        });
+      }
+    } catch (err: any) {
+      return res.status(502).json({
+        protocol: 'nerve.github.ssh_keys.v1',
+        error: 'GITHUB_UNREACHABLE',
+        message: err?.message || 'Unable to reach GitHub API.',
+      });
     }
   }
 
-  // If a public GitHub username is provided, query GitHub public keys endpoint
   if (username) {
     try {
       const pubRes = await fetch(`https://api.github.com/users/${encodeURIComponent(username)}/keys`, {
@@ -2354,11 +2496,18 @@ app.get('/api/v1/github/ssh-keys', authenticateApiKey, async (req, res) => {
           'User-Agent': 'Nerve-Work-Surface',
         },
       });
-      if (pubRes.ok) {
-        const pubKeys = await pubRes.json();
-        if (Array.isArray(pubKeys) && pubKeys.length > 0) {
-          const formatted = pubKeys.map((k: any, idx: number) => ({
-            id: Number(k.id || 9800000 + idx),
+      if (!pubRes.ok) {
+        const errBody: any = await pubRes.json().catch(() => ({}));
+        return res.status(pubRes.status).json({
+          protocol: 'nerve.github.ssh_keys.v1',
+          error: 'GITHUB_USER_KEYS_ERROR',
+          message: errBody?.message || `GitHub returned HTTP ${pubRes.status} for @${username}/keys`,
+        });
+      }
+      const pubKeys = await pubRes.json();
+      const formatted = Array.isArray(pubKeys)
+        ? pubKeys.map((k: any, idx: number) => ({
+            id: Number(k.id || 0) || idx + 1,
             title: `@${username} Public Key #${idx + 1}`,
             key: String(k.key || ''),
             fingerprint: `SHA256:${crypto.createHash('sha256').update(String(k.key || '')).digest('base64').replace(/=+$/, '')}`,
@@ -2366,29 +2515,31 @@ app.get('/api/v1/github/ssh-keys', authenticateApiKey, async (req, res) => {
             read_only: false,
             created_at: new Date().toISOString(),
             url: `https://github.com/${username}.keys`,
-          }));
-          return res.json({
-            protocol: 'nerve.github.ssh_keys.v1',
-            source: 'github_public_keys',
-            username,
-            keys: formatted,
-          });
-        }
-      }
-    } catch {
-      // Fallback to store
+          }))
+        : [];
+      return res.json({
+        protocol: 'nerve.github.ssh_keys.v1',
+        source: 'github_public_keys',
+        username,
+        keys: formatted,
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        protocol: 'nerve.github.ssh_keys.v1',
+        error: 'GITHUB_UNREACHABLE',
+        message: err?.message || 'Unable to fetch public SSH keys from GitHub.',
+      });
     }
   }
 
-  // Fallback to in-memory store
   return res.json({
     protocol: 'nerve.github.ssh_keys.v1',
-    source: 'github_cache',
+    source: 'local_registered_keys',
     keys: Array.from(GITHUB_SSH_KEYS_STORE.values()),
   });
 });
 
-// Add a new GitHub SSH Key: POST to GitHub API (or fallback store)
+// Add a new GitHub SSH Key: POST to GitHub API (or explicit local store when no GitHub token is passed)
 app.post('/api/v1/github/ssh-keys', authenticateApiKey, async (req, res) => {
   const {
     title = '',
@@ -2406,7 +2557,6 @@ app.post('/api/v1/github/ssh-keys', authenticateApiKey, async (req, res) => {
     });
   }
 
-  // Validate SSH key prefix
   const validPrefixes = ['ssh-ed25519', 'ssh-rsa', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521', 'sk-ssh-ed25519@openssh.com'];
   const isValidFormat = validPrefixes.some((p) => cleanKey.startsWith(p));
   if (!isValidFormat) {
@@ -2432,23 +2582,31 @@ app.post('/api/v1/github/ssh-keys', authenticateApiKey, async (req, res) => {
           key: cleanKey,
         }),
       });
-      if (ghPostRes.ok) {
-        const created = await ghPostRes.json();
-        return res.status(201).json({
+      const ghBody: any = await ghPostRes.json().catch(() => ({}));
+      if (!ghPostRes.ok) {
+        return res.status(ghPostRes.status).json({
           protocol: 'nerve.github.ssh_keys.v1',
-          source: 'github_api',
-          key: created,
+          error: 'GITHUB_API_ERROR',
+          message: ghBody?.message || `GitHub rejected SSH key (${ghPostRes.status}).`,
         });
       }
-    } catch {
-      // Fallback to store
+      return res.status(201).json({
+        protocol: 'nerve.github.ssh_keys.v1',
+        source: 'github_api',
+        key: ghBody,
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        protocol: 'nerve.github.ssh_keys.v1',
+        error: 'GITHUB_UNREACHABLE',
+        message: err?.message || 'Unable to reach GitHub API.',
+      });
     }
   }
 
-  // Generate fingerprint and store record
   const sha256 = crypto.createHash('sha256').update(cleanKey).digest('base64').replace(/=+$/, '');
   const fingerprint = `SHA256:${sha256}`;
-  const id = Math.floor(9800000 + Math.random() * 199999);
+  const id = crypto.randomInt(100000, 9999999);
 
   const record: GitHubSshKeyRecord = {
     id,
@@ -2458,13 +2616,13 @@ app.post('/api/v1/github/ssh-keys', authenticateApiKey, async (req, res) => {
     verified: true,
     read_only: Boolean(read_only),
     created_at: new Date().toISOString(),
-    url: `https://api.github.com/user/keys/${id}`,
+    url: `nerve://ssh/github-keys/${id}`,
   };
 
   GITHUB_SSH_KEYS_STORE.set(id, record);
   return res.status(201).json({
     protocol: 'nerve.github.ssh_keys.v1',
-    source: 'github_store',
+    source: 'local_registered_keys',
     key: record,
   });
 });
@@ -2497,70 +2655,154 @@ app.delete('/api/v1/github/ssh-keys/:id', authenticateApiKey, async (req, res) =
   });
 });
 
+const fetchRealGitHubCiRecord = async (
+  repoSlug: string,
+  branchHint = 'main',
+  githubToken?: string
+): Promise<CiBuildStatusRecord> => {
+  const cleanRepo = repoSlug.trim().replace(/^\/+|\/+$/g, '');
+  const ghHeaders: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'Nerve-Work-Surface',
+  };
+  if (githubToken) {
+    ghHeaders.Authorization = `Bearer ${githubToken}`;
+  }
+
+  let resolvedBranch = branchHint;
+  let latestCommit = 'HEAD';
+  let workflowName = 'GitHub Actions';
+  let status: CiStatusState = 'Pending';
+  let duration = '—';
+  let lastRunAt = new Date().toISOString();
+  let recentBuilds: CiBuildHistoryEntry[] = [];
+
+  if (cleanRepo.includes('/')) {
+    try {
+      const repoRes = await fetch(`https://api.github.com/repos/${cleanRepo}`, { headers: ghHeaders });
+      if (repoRes.ok) {
+        const repoJson: any = await repoRes.json();
+        if (repoJson?.default_branch && (!branchHint || branchHint === 'main')) {
+          resolvedBranch = repoJson.default_branch;
+        }
+      }
+      const runsRes = await fetch(
+        `https://api.github.com/repos/${cleanRepo}/actions/runs?per_page=10`,
+        { headers: ghHeaders }
+      );
+      if (runsRes.ok) {
+        const runsJson: any = await runsRes.json();
+        const runs: any[] = Array.isArray(runsJson?.workflow_runs) ? runsJson.workflow_runs : [];
+        if (runs.length > 0) {
+          const mapRunStatus = (r: any): CiStatusState => {
+            if (r.status === 'in_progress' || r.status === 'queued') return r.status === 'queued' ? 'Pending' : 'Running';
+            if (r.conclusion === 'success') return 'Passing';
+            if (r.conclusion === 'failure' || r.conclusion === 'timed_out' || r.conclusion === 'cancelled') return 'Failing';
+            return 'Pending';
+          };
+          const formatDur = (r: any): string => {
+            if (!r.run_started_at || !r.updated_at) return r.status === 'in_progress' ? 'running' : '—';
+            const sec = Math.max(1, Math.round((new Date(r.updated_at).getTime() - new Date(r.run_started_at).getTime()) / 1000));
+            return `${sec}s`;
+          };
+          const latest =
+            runs.find((r) => r.conclusion && r.conclusion !== 'skipped' && r.conclusion !== 'neutral') ||
+            runs[0];
+          workflowName = latest.name || 'GitHub Actions';
+          status = mapRunStatus(latest);
+          latestCommit = String(latest.head_sha || 'HEAD').slice(0, 7);
+          duration = formatDur(latest);
+          lastRunAt = latest.updated_at || latest.created_at || lastRunAt;
+          recentBuilds = runs.slice(0, 8).map((r) => ({
+            buildId: `#${r.run_number || r.id}`,
+            status: mapRunStatus(r),
+            commit: String(r.head_sha || '').slice(0, 7),
+            duration: formatDur(r),
+            timestamp: r.created_at || '',
+          }));
+        }
+      }
+    } catch {
+      // Preserve real empty/pending record if GitHub Actions API is unreachable
+    }
+  }
+
+  return {
+    repo: cleanRepo,
+    branch: resolvedBranch,
+    workflowName,
+    status,
+    latestCommit,
+    duration,
+    lastRunAt,
+    runner: 'github-hosted',
+    recentBuilds,
+  };
+};
+
 // Real-Time CI/CD Build Health Status Feed across Tracked Repositories
-app.get('/api/v1/ci/status', authenticateApiKey, (req, res) => {
+app.get('/api/v1/ci/status', authenticateApiKey, async (req, res) => {
   const keyCtx = (req as any).apiKeyContext;
+  const githubToken =
+    (req.headers['x-github-token'] as string) || String(req.query.githubToken || '').trim() || undefined;
+  const entries = Array.from(CI_BUILD_HEALTH_STORE.values());
+  const refreshed = await Promise.all(
+    entries.map((item) => fetchRealGitHubCiRecord(item.repo, item.branch, githubToken))
+  );
+  refreshed.forEach((rec) => CI_BUILD_HEALTH_STORE.set(rec.repo, rec));
+
   res.json({
     protocol: 'nerve.ci.v1',
     environment: keyCtx?.environment || 'live',
     timestamp: new Date().toISOString(),
-    repositories: Array.from(CI_BUILD_HEALTH_STORE.values()),
+    repositories: refreshed,
   });
 });
 
-app.post('/api/v1/ci/trigger', authenticateApiKey, (req, res) => {
-  const { repo = 'acme-cloud/edge-router', status = 'Passing' } = req.body || {};
-  const existing = CI_BUILD_HEALTH_STORE.get(repo);
-  const validStatuses: CiStatusState[] = ['Passing', 'Failing', 'Running', 'Pending'];
-  const nextStatus: CiStatusState = validStatuses.includes(status) ? status : 'Passing';
+app.post('/api/v1/ci/trigger', authenticateApiKey, async (req, res) => {
+  const { repo = '', workflowId = '', branch = 'main' } = req.body || {};
+  const githubToken =
+    (req.headers['x-github-token'] as string) || String(req.body?.githubToken || '').trim() || undefined;
 
-  const nextCommit =
-    nextStatus === 'Passing'
-      ? 'c91d4b0'
-      : nextStatus === 'Failing'
-      ? '8f4e2a1'
-      : nextStatus === 'Running'
-      ? 'd40e11b'
-      : 'e12f90a';
-  const nextDuration =
-    nextStatus === 'Running' ? 'running...' : nextStatus === 'Pending' ? 'queued' : nextStatus === 'Passing' ? '48s' : '52s';
+  if (!repo || !String(repo).includes('/')) {
+    return res.status(400).json({
+      error: 'INVALID_REPO',
+      message: 'A real GitHub owner/repo is required to refresh or dispatch CI workflows.',
+    });
+  }
 
-  const newBuildEntry: CiBuildHistoryEntry = {
-    buildId: `#${Math.floor(420 + Math.random() * 500)}`,
-    status: nextStatus,
-    commit: nextCommit,
-    duration: nextDuration,
-    timestamp: 'Just now',
-  };
-
-  const updated: CiBuildStatusRecord = existing
-    ? {
-        ...existing,
-        status: nextStatus,
-        latestCommit: nextCommit,
-        duration: nextDuration,
-        lastRunAt: new Date().toLocaleTimeString(),
-        recentBuilds: [newBuildEntry, ...(existing.recentBuilds || [])].slice(0, 5),
+  if (githubToken && workflowId) {
+    try {
+      const dispatchRes = await fetch(
+        `https://api.github.com/repos/${String(repo).trim()}/actions/workflows/${encodeURIComponent(String(workflowId))}/dispatches`,
+        {
+          method: 'POST',
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${githubToken}`,
+            'User-Agent': 'Nerve-Work-Surface',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ref: branch }),
+        }
+      );
+      if (!dispatchRes.ok) {
+        const errBody = await dispatchRes.text().catch(() => '');
+        return res.status(dispatchRes.status).json({
+          error: 'GITHUB_WORKFLOW_DISPATCH_FAILED',
+          message: errBody || `GitHub API returned ${dispatchRes.status}`,
+        });
       }
-    : {
-        repo,
-        branch: 'main',
-        workflowName: 'Edge Runtime CI',
-        status: nextStatus,
-        latestCommit: nextCommit,
-        duration: nextDuration,
-        lastRunAt: new Date().toLocaleTimeString(),
-        runner: 'ubuntu-latest-arm64',
-        recentBuilds: [
-          newBuildEntry,
-          { buildId: '#418', status: 'Passing', commit: '6b3d10c', duration: '47s', timestamp: '38m ago' },
-          { buildId: '#417', status: 'Passing', commit: '4a91e8f', duration: '49s', timestamp: '2h ago' },
-          { buildId: '#416', status: 'Failing', commit: '1c74b2a', duration: '55s', timestamp: '5h ago' },
-          { buildId: '#415', status: 'Passing', commit: '9e02d1b', duration: '46s', timestamp: '9h ago' },
-        ],
-      };
+    } catch (err: any) {
+      return res.status(502).json({
+        error: 'GITHUB_DISPATCH_ERROR',
+        message: err?.message || 'Failed to contact GitHub Actions API',
+      });
+    }
+  }
 
-  CI_BUILD_HEALTH_STORE.set(repo, updated);
+  const updated = await fetchRealGitHubCiRecord(String(repo), String(branch), githubToken);
+  CI_BUILD_HEALTH_STORE.set(updated.repo, updated);
 
   res.json({
     protocol: 'nerve.ci.v1',
@@ -2569,47 +2811,73 @@ app.post('/api/v1/ci/trigger', authenticateApiKey, (req, res) => {
   });
 });
 
-// 30-Day Deployment Success Rate & Build Duration Trends for D3.js Chart
-app.get('/api/v1/ci/metrics-30d', authenticateApiKey, (req, res) => {
-  const repoFilter = (req.query.repo as string) || 'all';
-  const now = new Date();
-  const edgeStatus = CI_BUILD_HEALTH_STORE.get('acme-cloud/edge-router')?.status || 'Failing';
+// 30-Day Real GitHub Actions Deployment Success Rate & Build Duration Trends
+app.get('/api/v1/ci/metrics-30d', authenticateApiKey, async (req, res) => {
+  const repoFilter = String(req.query.repo || 'all').trim();
+  const githubToken =
+    (req.headers['x-github-token'] as string) || String(req.query.githubToken || '').trim() || undefined;
+  const ghHeaders: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'Nerve-Work-Surface',
+  };
+  if (githubToken) {
+    ghHeaders.Authorization = `Bearer ${githubToken}`;
+  }
 
-  // Deterministic 30-day trend generator anchored to live CI state on day 30
+  const targetRepos =
+    repoFilter !== 'all' && repoFilter.includes('/')
+      ? [repoFilter]
+      : Array.from(CI_BUILD_HEALTH_STORE.keys()).filter((r) => r.includes('/'));
+
+  const allRuns: any[] = [];
+  await Promise.all(
+    targetRepos.slice(0, 5).map(async (r) => {
+      try {
+        const resp = await fetch(`https://api.github.com/repos/${r}/actions/runs?per_page=100`, {
+          headers: ghHeaders,
+        });
+        if (resp.ok) {
+          const json: any = await resp.json();
+          if (Array.isArray(json?.workflow_runs)) {
+            allRuns.push(...json.workflow_runs);
+          }
+        }
+      } catch {
+        // Ignore individual repo fetch error
+      }
+    })
+  );
+
+  const now = new Date();
   const points = Array.from({ length: 30 }, (_, idx) => {
     const dayOffset = 29 - idx;
     const d = new Date(now.getTime() - dayOffset * 24 * 60 * 60 * 1000);
+    const isoDay = d.toISOString().slice(0, 10);
     const dateLabel = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 
-    const wave = Math.sin(idx * 0.45) * 3.2 + Math.cos(idx * 0.25) * 1.8;
-    let baseSuccess = 94.5 + wave;
-    let baseDurationSec = Math.round(58 - Math.sin(idx * 0.35) * 9 + (idx % 4) * 2);
+    const dayRuns = allRuns.filter((run) => String(run.created_at || '').startsWith(isoDay));
+    const completed = dayRuns.filter((run) => run.conclusion);
+    const passed = completed.filter((run) => run.conclusion === 'success').length;
+    const durations = dayRuns
+      .map((run) => {
+        if (!run.run_started_at || !run.updated_at) return null;
+        return Math.max(1, Math.round((new Date(run.updated_at).getTime() - new Date(run.run_started_at).getTime()) / 1000));
+      })
+      .filter((v): v is number => v !== null);
 
-    if (repoFilter === 'acme-cloud/edge-router') {
-      baseSuccess = 91.0 + wave;
-      baseDurationSec = Math.round(51 - Math.sin(idx * 0.4) * 7);
-      if (idx === 29) {
-        baseSuccess = edgeStatus === 'Passing' ? 99.2 : 78.4;
-        baseDurationSec = edgeStatus === 'Passing' ? 48 : 64;
-      }
-    } else if (repoFilter === 'vercel/next-edge-cache') {
-      baseSuccess = 97.2 + Math.sin(idx * 0.3) * 1.9;
-      baseDurationSec = Math.round(72 - Math.cos(idx * 0.4) * 6);
-    } else if (repoFilter === 'rust-lang/cargo-mobile') {
-      baseSuccess = 95.8 + Math.cos(idx * 0.35) * 2.4;
-      baseDurationSec = Math.round(124 - Math.sin(idx * 0.3) * 11);
-    } else if (idx === 29) {
-      baseSuccess = edgeStatus === 'Passing' ? 98.8 : 89.4;
-      baseDurationSec = edgeStatus === 'Passing' ? 54 : 68;
-    }
+    const successRate =
+      completed.length > 0 ? Number(((passed / completed.length) * 100).toFixed(1)) : 0;
+    const avgDurationSec =
+      durations.length > 0
+        ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)
+        : 0;
 
-    const clampedSuccess = Number(Math.min(100, Math.max(72, baseSuccess)).toFixed(1));
     return {
       dayIndex: idx + 1,
       dateLabel,
-      successRate: clampedSuccess,
-      avgDurationSec: Math.max(28, baseDurationSec),
-      deploymentsCount: 12 + (idx % 7) * 3,
+      successRate,
+      avgDurationSec,
+      deploymentsCount: dayRuns.length,
     };
   });
 
@@ -2617,119 +2885,102 @@ app.get('/api/v1/ci/metrics-30d', authenticateApiKey, (req, res) => {
     protocol: 'nerve.ci.metrics.v1',
     repo: repoFilter,
     windowDays: 30,
+    totalRunsObserved: allRuns.length,
     series: points,
   });
 });
 
-// Real GitHub Developer Profile Lookup & Default Verified GitHub Peers
-const FALLBACK_GITHUB_PROFILES: Record<string, any> = {
-  sindresorhus: {
-    login: 'sindresorhus',
-    name: 'Sindre Sorhus',
-    avatar_url: 'https://avatars.githubusercontent.com/u/170270?v=4',
-    bio: 'Full-Time Open-Sourcerer · Maintainer of 1,000+ npm & Swift packages',
-    company: 'Open Source Maintainer',
-    public_repos: 1128,
-    followers: 69500,
-    following: 35,
-  },
-  yyx990803: {
-    login: 'yyx990803',
-    name: 'Evan You',
-    avatar_url: 'https://avatars.githubusercontent.com/u/499550?v=4',
-    bio: 'Creator of Vue.js, Vite, and VoidZero toolchain',
-    company: 'VoidZero / Vite',
-    public_repos: 194,
-    followers: 102400,
-    following: 95,
-  },
-  gaearon: {
-    login: 'gaearon',
-    name: 'Dan Abramov',
-    avatar_url: 'https://avatars.githubusercontent.com/u/810438?v=4',
-    bio: 'Working on Bluesky & React architecture',
-    company: 'Bluesky / React Core Alumni',
-    public_repos: 265,
-    followers: 88200,
-    following: 170,
-  },
-  shadcn: {
-    login: 'shadcn',
-    name: 'shadcn',
-    avatar_url: 'https://avatars.githubusercontent.com/u/124599?v=4',
-    bio: 'Building ui.shadcn.com & design systems at Vercel',
-    company: 'Vercel',
-    public_repos: 84,
-    followers: 56000,
-    following: 42,
-  },
-};
+// Real GitHub Developer Profile Lookup (strictly live GitHub API, no fabricated fallback profiles)
+async function resolveGitHubUser(username: string, githubToken?: string) {
+  const clean = username.trim().replace(/^@/, '');
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'Nerve-Work-Surface',
+  };
+  if (githubToken) headers.Authorization = `Bearer ${githubToken}`;
 
-async function resolveGitHubUser(username: string) {
-  const clean = username.trim().replace(/^@/, '').toLowerCase();
-  try {
-    const ghRes = await fetch(`https://api.github.com/users/${encodeURIComponent(clean)}`, {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'Nerve-Work-Surface',
-      },
-    });
-    if (ghRes.ok) {
-      const ghData = await ghRes.json();
-      if (ghData && ghData.login) {
-        return ghData;
-      }
-    }
-  } catch {
-    // Fallback if offline or rate-limited
+  const [userRes, reposRes] = await Promise.all([
+    fetch(`https://api.github.com/users/${encodeURIComponent(clean)}`, { headers }),
+    fetch(`https://api.github.com/users/${encodeURIComponent(clean)}/repos?sort=updated&per_page=5`, { headers }),
+  ]);
+
+  if (!userRes.ok) {
+    const errJson: any = await userRes.json().catch(() => ({}));
+    return {
+      ok: false as const,
+      status: userRes.status,
+      error: errJson?.message || `GitHub API returned HTTP ${userRes.status}`,
+    };
   }
 
-  return (
-    FALLBACK_GITHUB_PROFILES[clean] || {
-      login: clean,
-      name: clean,
-      avatar_url: `https://avatars.githubusercontent.com/${encodeURIComponent(clean)}`,
-      bio: 'GitHub Open-Source Developer',
-      company: 'GitHub Community',
-      public_repos: 48,
-      followers: 210,
-      following: 65,
-    }
-  );
+  const ghData: any = await userRes.json();
+  const reposList: any[] = reposRes.ok ? await reposRes.json().catch(() => []) : [];
+  const maintainedRepos = Array.isArray(reposList)
+    ? reposList.map((r: any) => String(r?.full_name || '')).filter(Boolean)
+    : [];
+
+  return {
+    ok: true as const,
+    ghUser: ghData,
+    maintainedRepos,
+  };
 }
 
 app.get('/api/v1/github/profile/:username', async (req, res) => {
-  const ghUser = await resolveGitHubUser(req.params.username || 'sindresorhus');
-  const initials = String(ghUser.name || ghUser.login || 'GH')
-    .split(' ')
-    .map((w: string) => w[0])
-    .join('')
-    .slice(0, 2)
-    .toUpperCase();
+  const username = String(req.params.username || '').trim();
+  if (!username) {
+    return res.status(400).json({ error: 'MISSING_USERNAME', message: 'GitHub username is required.' });
+  }
+  const githubToken = (req.headers['x-github-token'] as string) || String(req.query.githubToken || '').trim() || undefined;
 
-  const peer = {
-    id: `gh-${ghUser.login.toLowerCase()}`,
-    handle: ghUser.login,
-    name: ghUser.name || ghUser.login,
-    role: ghUser.bio || 'Open-Source Maintainer',
-    organization: String(ghUser.company || 'GitHub Open Source').replace(/^@/, ''),
-    avatarUrl: ghUser.avatar_url,
-    youFollowThem: true,
-    theyFollowYou: true,
-    proofOfWorkCommits: Math.max(25, Number(ghUser.public_repos || 30) * 12),
-    mergedPrs: Math.max(10, Number(ghUser.public_repos || 20) * 3),
-    maintainedRepos: ['acme-cloud/edge-router', 'vercel/next-edge-cache'],
-    focusModeOptOut: false,
-    statusText: ghUser.bio || 'Active on GitHub',
-    activeBranch: 'main',
-    avatarInitials: initials,
-  };
+  try {
+    const resolved = await resolveGitHubUser(username, githubToken);
+    if (!resolved.ok) {
+      return res.status(resolved.status).json({
+        protocol: 'nerve.github.v1',
+        error: 'GITHUB_PROFILE_LOOKUP_FAILED',
+        message: resolved.error,
+      });
+    }
 
-  res.json({
-    protocol: 'nerve.github.v1',
-    peer,
-    rawGitHubProfile: ghUser,
-  });
+    const { ghUser, maintainedRepos } = resolved;
+    const initials = String(ghUser.name || ghUser.login || 'GH')
+      .split(' ')
+      .map((w: string) => w[0])
+      .join('')
+      .slice(0, 2)
+      .toUpperCase();
+
+    const peer = {
+      id: `gh-${String(ghUser.login).toLowerCase()}`,
+      handle: ghUser.login,
+      name: ghUser.name || ghUser.login,
+      role: ghUser.bio || 'GitHub User',
+      organization: String(ghUser.company || 'GitHub').replace(/^@/, ''),
+      avatarUrl: ghUser.avatar_url,
+      youFollowThem: true,
+      theyFollowYou: true,
+      proofOfWorkCommits: Number(ghUser.public_repos || 0),
+      mergedPrs: 0,
+      maintainedRepos,
+      focusModeOptOut: false,
+      statusText: ghUser.bio || 'Active on GitHub',
+      activeBranch: 'main',
+      avatarInitials: initials,
+    };
+
+    res.json({
+      protocol: 'nerve.github.v1',
+      peer,
+      rawGitHubProfile: ghUser,
+    });
+  } catch (err: any) {
+    res.status(502).json({
+      protocol: 'nerve.github.v1',
+      error: 'GITHUB_UNREACHABLE',
+      message: err?.message || 'Unable to reach GitHub API.',
+    });
+  }
 });
 
 // Strict Same-Email Verification for Pulling / Syncing a Developer Profile into Nerve
@@ -3424,25 +3675,24 @@ app.get('/api/v1/github/repo-files', async (req, res) => {
     return res.status(400).json({ error: 'INVALID_REPO', message: 'Provide owner/repo format.' });
   }
 
-  const headers = {
+  const githubToken =
+    (req.headers['x-github-token'] as string) || String(req.query.githubToken || '').trim() || undefined;
+  const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     'User-Agent': 'Nerve-Work-Surface',
   };
+  if (githubToken) {
+    headers.Authorization = `Bearer ${githubToken}`;
+  }
 
   let defaultBranch = 'main';
-  let description = `GitHub repository ${repoSlug}`;
-  let openIssues = 1;
+  let description = '';
+  let openIssues = 0;
   let stars: number | undefined = undefined;
   let htmlUrl = `https://github.com/${repoSlug}`;
-  let filePath = 'README.md';
+  let filePath = '';
   let treeFiles: string[] = [];
-  let lines: string[] = [
-    `// Repository: ${repoSlug}`,
-    `// Loaded into Nerve Codespace`,
-    `export async function handler(req: Request): Promise<Response> {`,
-    `  return new Response(JSON.stringify({ ok: true, repo: "${repoSlug}" }));`,
-    `}`,
-  ];
+  let lines: string[] = [];
 
   const TEXT_PRIORITY_REGEX =
     /^(readme\.md|package\.json|src\/index\.(ts|tsx|js|jsx)|src\/app\.(ts|tsx|js|jsx)|index\.(ts|tsx|js|jsx)|main\.(py|go|rs|ts|js)|src\/main\.(rs|ts|go|py))$/i;
@@ -3451,17 +3701,23 @@ app.get('/api/v1/github/repo-files', async (req, res) => {
 
   try {
     const repoRes = await fetch(`https://api.github.com/repos/${repoSlug}`, { headers });
-    if (repoRes.ok) {
-      const repoData = await repoRes.json();
-      defaultBranch = repoData.default_branch || 'main';
-      description = repoData.description || description;
-      openIssues = Number(repoData.open_issues_count || 0);
-      if (typeof repoData.stargazers_count === 'number') {
-        stars = repoData.stargazers_count;
-      }
-      if (typeof repoData.html_url === 'string' && repoData.html_url.trim()) {
-        htmlUrl = repoData.html_url;
-      }
+    if (!repoRes.ok) {
+      const errJson: any = await repoRes.json().catch(() => ({}));
+      return res.status(repoRes.status).json({
+        error: 'GITHUB_REPO_ERROR',
+        message: errJson?.message || `GitHub API returned HTTP ${repoRes.status} for ${repoSlug}`,
+      });
+    }
+
+    const repoData: any = await repoRes.json();
+    defaultBranch = repoData.default_branch || 'main';
+    description = repoData.description || `GitHub repository ${repoSlug}`;
+    openIssues = Number(repoData.open_issues_count || 0);
+    if (typeof repoData.stargazers_count === 'number') {
+      stars = repoData.stargazers_count;
+    }
+    if (typeof repoData.html_url === 'string' && repoData.html_url.trim()) {
+      htmlUrl = repoData.html_url;
     }
 
     // Fetch full recursive git tree so all real repository files appear in the File Explorer
@@ -3470,7 +3726,7 @@ app.get('/api/v1/github/repo-files', async (req, res) => {
       { headers }
     );
     if (treeRes.ok) {
-      const treeData = await treeRes.json();
+      const treeData: any = await treeRes.json();
       if (Array.isArray(treeData.tree)) {
         const blobs = treeData.tree
           .filter(
@@ -3500,7 +3756,7 @@ app.get('/api/v1/github/repo-files', async (req, res) => {
           .join('/');
         const rawRes = await fetch(
           `https://raw.githubusercontent.com/${repoSlug}/${encodeURIComponent(defaultBranch)}/${encodedPath}`,
-          { headers: { 'User-Agent': 'Nerve-Work-Surface' } }
+          { headers: githubToken ? { Authorization: `Bearer ${githubToken}`, 'User-Agent': 'Nerve-Work-Surface' } : { 'User-Agent': 'Nerve-Work-Surface' } }
         );
         if (rawRes.ok) {
           const rawText = await rawRes.text();
@@ -3512,7 +3768,7 @@ app.get('/api/v1/github/repo-files', async (req, res) => {
         headers,
       });
       if (contentsRes.ok) {
-        const items = await contentsRes.json();
+        const items: any = await contentsRes.json();
         if (Array.isArray(items)) {
           treeFiles = items
             .filter((f: any) => f.type === 'file' && typeof f.path === 'string')
@@ -3537,8 +3793,11 @@ app.get('/api/v1/github/repo-files', async (req, res) => {
         }
       }
     }
-  } catch {
-    // Use fallback lines if GitHub API is unreachable
+  } catch (err: any) {
+    return res.status(502).json({
+      error: 'GITHUB_FETCH_FAILED',
+      message: err?.message || 'Unable to reach GitHub API',
+    });
   }
 
   res.json({
@@ -3550,7 +3809,7 @@ app.get('/api/v1/github/repo-files', async (req, res) => {
     openIssues,
     stars,
     htmlUrl,
-    filePath,
+    filePath: filePath || 'README.md',
     treeFiles,
     lines,
   });
@@ -3949,40 +4208,18 @@ const handleUsersByEmailLookup = async (req: Request, res: Response) => {
 app.get('/api/v1/users/by-email', authenticateApiKey, handleUsersByEmailLookup);
 app.post('/api/v1/users/by-email', authenticateApiKey, handleUsersByEmailLookup);
 
-// Track a newly added repository in CI/CD Health Store
-app.post('/api/v1/ci/track-repo', authenticateApiKey, (req, res) => {
-  const {
-    repo,
-    branch = 'main',
-    status = 'Passing',
-    latestCommit = '9d2a1f4',
-  } = req.body || {};
+// Track a newly added repository in CI/CD Health Store using real GitHub Actions data
+app.post('/api/v1/ci/track-repo', authenticateApiKey, async (req, res) => {
+  const { repo, branch = 'main' } = req.body || {};
+  const githubToken =
+    (req.headers['x-github-token'] as string) || String(req.body?.githubToken || '').trim() || undefined;
 
-  if (!repo) {
-    return res.status(400).json({ error: 'MISSING_REPO', message: 'Field repo is required.' });
+  if (!repo || !String(repo).includes('/')) {
+    return res.status(400).json({ error: 'MISSING_REPO', message: 'Field repo (owner/repo) is required.' });
   }
 
-  const validStatuses: CiStatusState[] = ['Passing', 'Failing', 'Running', 'Pending'];
-  const nextStatus: CiStatusState = validStatuses.includes(status) ? status : 'Passing';
-  const record: CiBuildStatusRecord = {
-    repo,
-    branch,
-    workflowName: 'GitHub Actions CI',
-    status: nextStatus,
-    latestCommit,
-    duration: '44s',
-    lastRunAt: new Date().toLocaleTimeString(),
-    runner: 'ubuntu-latest-x64',
-    recentBuilds: [
-      { buildId: '#105', status: nextStatus, commit: latestCommit, duration: '44s', timestamp: 'Just now' },
-      { buildId: '#104', status: 'Passing', commit: '7c2e19a', duration: '42s', timestamp: '1h ago' },
-      { buildId: '#103', status: 'Passing', commit: '5a91b0e', duration: '46s', timestamp: '3h ago' },
-      { buildId: '#102', status: 'Failing', commit: '2f84d1c', duration: '51s', timestamp: '7h ago' },
-      { buildId: '#101', status: 'Passing', commit: '1b03e7f', duration: '43s', timestamp: '12h ago' },
-    ],
-  };
-
-  CI_BUILD_HEALTH_STORE.set(repo, record);
+  const record = await fetchRealGitHubCiRecord(String(repo), String(branch), githubToken);
+  CI_BUILD_HEALTH_STORE.set(record.repo, record);
 
   res.status(201).json({
     protocol: 'nerve.ci.v1',
@@ -4149,9 +4386,11 @@ app.post('/api/v1/sovereignty/status', authenticateApiKey, (req, res) => {
   });
 });
 
-// 3. Feature 3: Dynamic Repo & Folder Deep-Linking Parser
-app.post('/api/v1/syntax/parse', authenticateApiKey, (req, res) => {
+// 3. Feature 3: Dynamic Repo & Folder Deep-Linking Parser (enriched with real GitHub & CI state)
+app.post('/api/v1/syntax/parse', authenticateApiKey, async (req, res) => {
   const { text = '' } = req.body || {};
+  const githubToken =
+    (req.headers['x-github-token'] as string) || String(req.body?.githubToken || '').trim() || undefined;
 
   if (!text) {
     return res.status(400).json({ error: 'EMPTY_TEXT', message: 'Field text is required.' });
@@ -4159,46 +4398,75 @@ app.post('/api/v1/syntax/parse', authenticateApiKey, (req, res) => {
 
   // Match syntax: owner/repo or owner/repo#branch/path/to/file:L120
   const regex = /([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+)(?:#([a-zA-Z0-9_.-]+))?(?:\/([a-zA-Z0-9_./-]+))?(?::L(\d+)(?:-L?(\d+))?)?/g;
-  const matches: Array<{
+  const rawMatches: Array<{
     raw: string;
     repo: string;
     branch: string;
     filePath: string;
     lineStart: number;
     lineEnd: number;
-    ciStatus: 'passing' | 'failing' | 'running';
-    latestCommit: string;
-    openPrs: number;
-    deepLinkUri: string;
-    vscodeUri: string;
   }> = [];
 
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {
     const repo = match[1];
-    // Filter out natural language words with slashes
     if (['and/or', 'os/version', 'opt-in/opt-out', 'ci/cd', 'tcp/ip', 'http/2', 'ui/ux', 'client/server'].includes(repo.toLowerCase())) {
       continue;
     }
     const branch = match[2] || 'main';
-    const filePath = match[3] || 'src/index.ts';
+    const filePath = match[3] || '';
     const lineStart = match[4] ? parseInt(match[4], 10) : 1;
     const lineEnd = match[5] ? parseInt(match[5], 10) : lineStart;
-
-    matches.push({
-      raw: match[0],
-      repo,
-      branch,
-      filePath,
-      lineStart,
-      lineEnd,
-      ciStatus: filePath.includes('handler') || filePath.includes('stream') ? 'failing' : 'passing',
-      latestCommit: '8f4e2a1',
-      openPrs: 4,
-      deepLinkUri: `nerve://open?repo=${encodeURIComponent(repo)}&ref=${encodeURIComponent(branch)}&path=${encodeURIComponent(filePath)}&line=${lineStart}`,
-      vscodeUri: `vscode://nerve.open?repo=${encodeURIComponent(repo)}&path=${encodeURIComponent(filePath)}&line=${lineStart}`,
-    });
+    rawMatches.push({ raw: match[0], repo, branch, filePath, lineStart, lineEnd });
   }
+
+  const ghHeaders: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'Nerve-Work-Surface',
+  };
+  if (githubToken) ghHeaders.Authorization = `Bearer ${githubToken}`;
+
+  const matches = await Promise.all(
+    rawMatches.slice(0, 6).map(async (item) => {
+      const ciRecord =
+        CI_BUILD_HEALTH_STORE.get(item.repo) ||
+        (await fetchRealGitHubCiRecord(item.repo, item.branch, githubToken));
+      let openPrs = 0;
+      try {
+        const pullsRes = await fetch(
+          `https://api.github.com/repos/${item.repo}/pulls?state=open&per_page=10`,
+          { headers: ghHeaders }
+        );
+        if (pullsRes.ok) {
+          const pulls = await pullsRes.json().catch(() => []);
+          openPrs = Array.isArray(pulls) ? pulls.length : 0;
+        }
+      } catch {
+        openPrs = 0;
+      }
+
+      const mappedStatus: 'passing' | 'failing' | 'running' =
+        ciRecord.status === 'Failing'
+          ? 'failing'
+          : ciRecord.status === 'Running'
+          ? 'running'
+          : 'passing';
+
+      return {
+        raw: item.raw,
+        repo: item.repo,
+        branch: item.branch,
+        filePath: item.filePath,
+        lineStart: item.lineStart,
+        lineEnd: item.lineEnd,
+        ciStatus: mappedStatus,
+        latestCommit: ciRecord.latestCommit,
+        openPrs,
+        deepLinkUri: `nerve://open?repo=${encodeURIComponent(item.repo)}&ref=${encodeURIComponent(item.branch)}&path=${encodeURIComponent(item.filePath)}&line=${item.lineStart}`,
+        vscodeUri: `vscode://nerve.open?repo=${encodeURIComponent(item.repo)}&path=${encodeURIComponent(item.filePath)}&line=${item.lineStart}`,
+      };
+    })
+  );
 
   res.json({
     protocol: 'nerve.deeplink.v1',
@@ -4208,31 +4476,60 @@ app.post('/api/v1/syntax/parse', authenticateApiKey, (req, res) => {
   });
 });
 
-// 4. Feature 6: Zero-Friction Incident Response & /bug Syntax Dispatch
+// 4. Feature 6: Zero-Friction Incident Response & /bug Syntax Dispatch (Repo, Tested App, & Security Audit)
 app.post('/api/v1/incidents/dispatch', authenticateApiKey, (req, res) => {
   const {
-    reporterHandle = 'primary-developer',
-    targetRepo = 'acme-cloud/edge-router',
+    reporterHandle = 'developer',
+    issueType,
+    issueCategory,
+    targetUrl = '',
+    httpMethod = 'GET',
+    severity = 'High',
+    securityProtocol = '',
+    verificationCommand = '',
+    targetRepo = '',
     branch = 'main',
-    filePath = 'src/proxy/stream-handler.ts',
-    lineNumber = 142,
-    stackTrace = "TypeError: Cannot read properties of undefined (reading 'flushHeaders') at pipeChunk",
-    summary = 'Unhandled runtime exception packaged via /bug syntax',
+    filePath = '',
+    lineNumber = 1,
+    stackTrace = '',
+    summary = 'Incident reported via /bug dispatch',
     clientPlatform = 'Nerve Universal Client (Web/Mobile)',
   } = req.body || {};
 
-  const ticketId = `INC-${Math.floor(1000 + Math.random() * 9000)}`;
+  const requestedType = issueType ?? issueCategory ?? 'repository';
+  const normalizedType =
+    requestedType === 'app_endpoint' || requestedType === 'security_audit'
+      ? requestedType
+      : 'repository';
+  const resolvedRepo =
+    String(targetRepo || '').trim() ||
+    String(targetUrl || '').trim() ||
+    'workspace';
+  const resolvedFile =
+    String(filePath || '').trim() ||
+    (normalizedType === 'repository' ? 'README.md' : '');
+  const ticketId = `INC-${crypto.randomInt(1000, 9999)}`;
+  const targetDescriptor =
+    normalizedType === 'repository'
+      ? `${resolvedRepo}#${branch}`
+      : targetUrl || resolvedRepo;
 
   const incidentRecord: IncidentRecord = {
     id: `inc_${crypto.randomBytes(4).toString('hex')}`,
     ticketId,
     reporterHandle,
-    targetRepo,
+    issueType: normalizedType,
+    targetUrl: targetUrl || undefined,
+    httpMethod: httpMethod || undefined,
+    severity: severity || undefined,
+    securityProtocol: securityProtocol || undefined,
+    verificationCommand: verificationCommand || undefined,
+    targetRepo: resolvedRepo,
     branch,
-    filePath,
+    filePath: resolvedFile,
     lineNumber: Number(lineNumber),
     summary,
-    stackTrace,
+    stackTrace: String(stackTrace || ''),
     clientPlatform,
     status: 'Open',
     createdAt: new Date().toISOString(),
@@ -4240,14 +4537,23 @@ app.post('/api/v1/incidents/dispatch', authenticateApiKey, (req, res) => {
       {
         time: new Date().toLocaleTimeString(),
         level: 'ERROR',
-        event: 'INCIDENT_DISPATCHED',
-        details: `Dispatched from ${clientPlatform} by @${reporterHandle} on ${targetRepo}#${branch}`,
+        event:
+          normalizedType === 'security_audit'
+            ? 'SECURITY_AUDIT_FINDING'
+            : normalizedType === 'app_endpoint'
+            ? 'APP_ENDPOINT_INCIDENT'
+            : 'INCIDENT_DISPATCHED',
+        details: `Dispatched from ${clientPlatform} by @${reporterHandle} on ${targetDescriptor}`,
       },
       {
         time: new Date().toLocaleTimeString(),
         level: 'INFO',
-        event: 'MAINTAINER_PING',
-        details: `Ping delivered to target maintainer side-by-side drawer at line ${lineNumber}`,
+        event:
+          normalizedType === 'repository' ? 'MAINTAINER_PING' : 'CLI_PROBE_LINKED',
+        details:
+          normalizedType === 'repository'
+            ? `Ping delivered to target maintainer side-by-side drawer at line ${lineNumber}`
+            : `Linked verification target (${verificationCommand || targetDescriptor}) in Codespace & CLI`,
       },
     ],
   };
@@ -4257,6 +4563,12 @@ app.post('/api/v1/incidents/dispatch', authenticateApiKey, (req, res) => {
   res.status(201).json({
     protocol: 'nerve.incident.v1',
     ticketId,
+    issueType: normalizedType,
+    targetUrl: targetUrl || undefined,
+    httpMethod: httpMethod || undefined,
+    severity: severity || undefined,
+    securityProtocol: securityProtocol || undefined,
+    verificationCommand: verificationCommand || undefined,
     dispatchedAt: incidentRecord.createdAt,
     status: 'TRIAGE_LIVE_IN_DRAWER',
     reporterHandle,
@@ -4268,8 +4580,11 @@ app.post('/api/v1/incidents/dispatch', authenticateApiKey, (req, res) => {
     stackTrace,
     clientPlatform,
     actions: {
-      sideBySideDrawerUri: `nerve://drawer/${targetRepo}/${branch}/${filePath}#L${lineNumber}`,
-      codespacePairUri: `nerve://codespaces/pair?ticket=${ticketId}&repo=${targetRepo}&branch=fix/${ticketId.toLowerCase()}`,
+      sideBySideDrawerUri:
+        normalizedType === 'repository'
+          ? `nerve://drawer/${targetRepo}/${branch}/${filePath}#L${lineNumber}`
+          : `nerve://cli-probe/${encodeURIComponent(targetDescriptor)}`,
+      codespacePairUri: `nerve://codespaces/pair?ticket=${ticketId}&target=${encodeURIComponent(targetDescriptor)}`,
       workflowReportUri: `/api/v1/incidents/${ticketId}`,
     },
   });
@@ -4462,15 +4777,22 @@ app.post('/api/v1/webhooks/github', authenticateApiKey, (req, res) => {
   const eventType = ((req.headers['x-github-event'] as string) || req.body?.event || 'issues').toLowerCase();
   const payload = req.body || {};
   const action = payload.action || 'opened';
-  const repoFullName = payload.repository?.full_name || payload.repo || 'acme-cloud/edge-router';
+  const repoFullName = String(payload.repository?.full_name || payload.repo || '').trim();
   const senderHandle = payload.sender?.login || 'github-webhook';
 
-  if (eventType === 'pull_request' && (action === 'closed' || action === 'merged') && (payload.pull_request?.merged !== false)) {
-    const prNumber = payload.pull_request?.number || 419;
-    const prTitle = payload.pull_request?.title || 'fix(proxy): guard flushHeaders on L142';
-    const targetTicketId = payload.ticketId || 'INC-4821';
+  if (!repoFullName) {
+    return res.status(400).json({
+      error: 'MISSING_REPOSITORY',
+      message: 'Webhook payload must include repository.full_name or repo.',
+    });
+  }
 
-    const existing = INCIDENTS_STORE.get(targetTicketId);
+  if (eventType === 'pull_request' && (action === 'closed' || action === 'merged') && (payload.pull_request?.merged !== false)) {
+    const prNumber = payload.pull_request?.number || 1;
+    const prTitle = payload.pull_request?.title || 'Merged Pull Request';
+    const targetTicketId = payload.ticketId || '';
+
+    const existing = targetTicketId ? INCIDENTS_STORE.get(targetTicketId) : undefined;
     if (existing) {
       existing.status = 'Resolved';
       existing.logs.push({
@@ -4486,9 +4808,8 @@ app.post('/api/v1/webhooks/github', authenticateApiKey, (req, res) => {
       CI_BUILD_HEALTH_STORE.set(repoFullName, {
         ...existingCi,
         status: 'Passing',
-        latestCommit: 'c91d4b0',
-        duration: '48s',
-        lastRunAt: new Date().toLocaleTimeString(),
+        latestCommit: String(payload.pull_request?.merge_commit_sha || existingCi.latestCommit || 'HEAD').slice(0, 7),
+        lastRunAt: new Date().toISOString(),
       });
     }
 
@@ -4497,8 +4818,8 @@ app.post('/api/v1/webhooks/github', authenticateApiKey, (req, res) => {
       event: 'pull_request',
       action: 'merged',
       repository: repoFullName,
-      ticketId: targetTicketId,
-      outcome: `PR #${prNumber} merged -> Auto-transitioned ${targetTicketId} to PR Merged & Deployed`,
+      ticketId: targetTicketId || `PR-${prNumber}`,
+      outcome: `PR #${prNumber} merged in ${repoFullName}${targetTicketId ? ` -> Auto-resolved ${targetTicketId}` : ''}`,
       timestamp: new Date().toLocaleTimeString(),
     };
     WEBHOOK_EVENTS_STORE.unshift(whLog);
@@ -4508,19 +4829,19 @@ app.post('/api/v1/webhooks/github', authenticateApiKey, (req, res) => {
       handled: true,
       event: 'pull_request.merged',
       repository: repoFullName,
-      ticketId: targetTicketId,
+      ticketId: targetTicketId || undefined,
       newStatus: 'PR Merged & Deployed',
       webhookEvent: whLog,
     });
   }
 
   // Default: issues.opened -> Automatically create incident in Nerve
-  const issueTitle = payload.issue?.title || payload.summary || 'Webhook: Unhandled stream backpressure drop';
-  const issueBody = payload.issue?.body || payload.stackTrace || "TypeError: Cannot read properties of undefined (reading 'flushHeaders') at pipeChunk (src/proxy/stream-handler.ts:142:19)";
-  const filePath = payload.filePath || 'src/proxy/stream-handler.ts';
-  const lineNumber = Number(payload.lineNumber || 142);
+  const issueTitle = payload.issue?.title || payload.summary || `GitHub issue opened in ${repoFullName}`;
+  const issueBody = payload.issue?.body || payload.stackTrace || '';
+  const filePath = payload.filePath || '';
+  const lineNumber = Number(payload.lineNumber || 1);
   const branch = payload.branch || 'main';
-  const ticketId = payload.ticketId || `INC-${Math.floor(1000 + Math.random() * 9000)}`;
+  const ticketId = payload.ticketId || `INC-${crypto.randomInt(1000, 9999)}`;
 
   const newIncident: IncidentRecord = {
     id: `inc_${crypto.randomBytes(4).toString('hex')}`,
@@ -4541,12 +4862,6 @@ app.post('/api/v1/webhooks/github', authenticateApiKey, (req, res) => {
         level: 'ERROR',
         event: 'GITHUB_WEBHOOK_ISSUE_OPENED',
         details: `Webhook received from ${repoFullName} by @${senderHandle} -> Created ${ticketId}`,
-      },
-      {
-        time: new Date().toLocaleTimeString(),
-        level: 'INFO',
-        event: 'SHARK_PIPELINE_INITIALIZED',
-        details: `Nerve Shark queued architecture profiling on ${filePath}:L${lineNumber}`,
       },
     ],
   };
@@ -4593,216 +4908,1373 @@ app.get('/api/v1/webhooks/events', authenticateApiKey, (_req, res) => {
 });
 
 // 5. Feature 4: Inline Codespaces Execution Endpoint
-app.post('/api/v1/codespaces/execute', authenticateApiKey, (req, res) => {
-  const {
-    command = 'npm test',
-    repo = 'acme-cloud/edge-router',
-    branch = 'main',
-    patchApplied = false,
-  } = req.body || {};
-  const rawCommand = String(command).trim();
+// SSRF-safe IP and URL validation for real terminal HTTP/TLS/DNS network probes
+const isPrivateOrReservedIp = (ipRaw: string): boolean => {
+  const ip = ipRaw.trim().toLowerCase();
+  if (!ip) return true;
+  if (ip === '::1' || ip === '::' || ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) {
+    return true;
+  }
+  const v4Mapped = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+  const parts = v4Mapped.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return net.isIPv6(ip) ? false : true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+};
 
-  const evaluateSingleCommand = (singleCmd: string): { output: string; exitCode: number } => {
-    const trimmed = singleCmd.trim();
-    let output = '';
-    let exitCode = 0;
+const validateSafeExternalTarget = async (
+  rawUrlOrHost: string
+): Promise<{ url: URL; resolvedIps: string[] }> => {
+  const normalized = /^https?:\/\//i.test(rawUrlOrHost)
+    ? rawUrlOrHost
+    : `https://${rawUrlOrHost}`;
+  const parsed = new URL(normalized);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported protocol '${parsed.protocol}'. Only http: and https: are allowed.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Embedded credentials in target URL are not allowed.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
+  ) {
+    throw new Error(`Blocked internal/reserved host '${parsed.hostname}'.`);
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error(`Blocked private/loopback IP address '${host}'.`);
+    }
+    return { url: parsed, resolvedIps: [host] };
+  }
+  const records = await dns.promises.lookup(host, { all: true });
+  if (!records || records.length === 0) {
+    throw new Error(`Could not resolve host '${parsed.hostname}'.`);
+  }
+  for (const rec of records) {
+    if (isPrivateOrReservedIp(rec.address)) {
+      throw new Error(`Blocked resolution to private/reserved IP '${rec.address}'.`);
+    }
+  }
+  return { url: parsed, resolvedIps: records.map((r) => r.address) };
+};
 
-    if (trimmed.startsWith('npm test') || trimmed.startsWith('pnpm test') || trimmed.startsWith('vitest')) {
-      if (patchApplied) {
-        output = [
-          `\x1b[36m> ${repo}@2.4.0 test\x1b[0m`,
-          `\x1b[36m> vitest run src/proxy/stream-handler.test.ts\x1b[0m`,
-          ``,
-          ` \x1b[1;32mPASS\x1b[0m src/proxy/stream-handler.test.ts (6 tests) \x1b[32m48ms\x1b[0m`,
-          `   \x1b[32m✓\x1b[0m initializes edge stream frame headers (7ms)`,
-          `   \x1b[32m✓\x1b[0m guards against aborted socket before flushHeaders on L142 (14ms)`,
-          `   \x1b[32m✓\x1b[0m releases backpressure lock on mid-chunk disconnect (11ms)`,
-          `   \x1b[32m✓\x1b[0m propagates telemetry span on graceful close (16ms)`,
-          ``,
-          `\x1b[1;32mTest Files  1 passed (1)\x1b[0m`,
-          `\x1b[1;32m     Tests  6 passed (6)\x1b[0m`,
-          `\x1b[90m  Duration  312ms (transform 44ms, setup 0ms, collect 68ms, tests 48ms)\x1b[0m`,
-        ].join('\n');
-        exitCode = 0;
-      } else {
-        output = [
-          `\x1b[36m> ${repo}@2.4.0 test\x1b[0m`,
-          `\x1b[36m> vitest run src/proxy/stream-handler.test.ts\x1b[0m`,
-          `\x1b[33mWARN\x1b[0m Unpatched stream handler detected on branch '${branch}'`,
-          ``,
-          ` \x1b[1;31mFAIL\x1b[0m src/proxy/stream-handler.test.ts (6 tests | \x1b[1;31m1 failed\x1b[0m) 52ms`,
-          `   \x1b[32m✓\x1b[0m initializes edge stream frame headers (8ms)`,
-          `   \x1b[1;31m× guards against aborted socket before flushHeaders on L142 (19ms)\x1b[0m`,
-          `     \x1b[31m→ TypeError: Cannot read properties of undefined (reading 'flushHeaders')\x1b[0m`,
-          `     \x1b[90m  at StreamHandler.pipeChunk (src/proxy/stream-handler.ts:142:19)\x1b[0m`,
-          ``,
-          `\x1b[1;31mTest Files  1 failed (1)\x1b[0m`,
-          `\x1b[1;31m     Tests  1 failed\x1b[0m | \x1b[32m5 passed\x1b[0m (6)`,
-        ].join('\n');
-        exitCode = 1;
+const executeRealHttpProbe = async (
+  trimmed: string
+): Promise<{ output: string; exitCode: number }> => {
+  const lower = trimmed.toLowerCase();
+  const isPowerShell =
+    lower.includes('invoke-webrequest') ||
+    /\biwr\b/i.test(trimmed) ||
+    lower.includes('invoke-restmethod') ||
+    /\birm\b/i.test(trimmed);
+  const isPython = lower.startsWith('python') || lower.includes('urllib') || lower.includes('requests.');
+  const isHeadOnly = /(?:^|\s)(-I|--head)(?:\s|$)/.test(trimmed);
+  const includeHeaders =
+    isHeadOnly ||
+    /(?:^|\s)(-i|--include)(?:\s|$)/.test(trimmed) ||
+    isPowerShell;
+  const followRedirects =
+    isPowerShell ||
+    isPython ||
+    /(?:^|\s)(-L|--location)(?:\s|$)/.test(trimmed);
+
+  // Extract Method
+  let method = isHeadOnly ? 'HEAD' : 'GET';
+  const methodMatch =
+    trimmed.match(/(?:-X|--request)\s+["']?([A-Za-z]+)["']?/i) ||
+    trimmed.match(/-Method\s+["']?([A-Za-z]+)["']?/i);
+  if (methodMatch) {
+    method = methodMatch[1].toUpperCase();
+  }
+
+  // Default User-Agent matching the requested client tool
+  let userAgent = isPython
+    ? 'Python-urllib/3.11'
+    : isPowerShell
+    ? 'Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1'
+    : 'curl/8.4.0';
+
+  const uaMatch =
+    trimmed.match(/-A\s+"([^"]+)"/i) ||
+    trimmed.match(/-A\s+'([^']+)'/i) ||
+    trimmed.match(/-A\s+([^\s]+)/i) ||
+    trimmed.match(/--user-agent\s+"([^"]+)"/i) ||
+    trimmed.match(/--user-agent\s+'([^']+)'/i) ||
+    trimmed.match(/-UserAgent\s+"([^"]+)"/i) ||
+    trimmed.match(/-UserAgent\s+'([^']+)'/i) ||
+    trimmed.match(/["']?User-Agent["']?\s*[=:]\s*["']([^"']+)["']/i);
+  if (uaMatch && uaMatch[1]) {
+    userAgent = uaMatch[1].trim();
+  }
+
+  // Extract custom headers (-H "K: V", -Headers @{"K"="V"}, Python headers={'K':'V'})
+  const requestHeaders: Record<string, string> = {
+    'User-Agent': userAgent,
+    Accept: '*/*',
+  };
+  const curlHeaderRegex = /(?:-H|--header)\s+["']([^"']+)["']/gi;
+  let hMatch: RegExpExecArray | null;
+  while ((hMatch = curlHeaderRegex.exec(trimmed)) !== null) {
+    const idx = hMatch[1].indexOf(':');
+    if (idx > 0) {
+      const k = hMatch[1].slice(0, idx).trim();
+      const v = hMatch[1].slice(idx + 1).trim();
+      if (k && k.toLowerCase() !== 'host') {
+        requestHeaders[k] = v;
       }
-    } else if (trimmed.startsWith('npm run build') || trimmed.startsWith('tsc')) {
-      output = [
-        `\x1b[36m> ${repo}@2.4.0 build\x1b[0m`,
-        `\x1b[36m> tsc --noEmit && vite build\x1b[0m`,
-        `\x1b[33mWARN\x1b[0m Bundle chunk inspection: edge-runtime worker target enabled`,
-        `\x1b[32m✓\x1b[0m 42 modules transformed.`,
-        `\x1b[1;32mSUCCESS\x1b[0m Built target in \x1b[32m640ms\x1b[0m (0 errors, 1 warning)`,
-      ].join('\n');
-      exitCode = 0;
-    } else if (trimmed.startsWith('git status') || trimmed.startsWith('git log')) {
-      output = [
-        `\x1b[36mOn branch ${branch}\x1b[0m`,
-        patchApplied
-          ? `\x1b[32mChanges staged for commit:\x1b[0m\n  \x1b[32mmodified:   src/proxy/stream-handler.ts\x1b[0m`
-          : `\x1b[33mWARN: Working tree clean (unpatched state on ${repo})\x1b[0m`,
-        `\x1b[90mLatest commit: HEAD -> ${branch}\x1b[0m`,
-      ].join('\n');
-      exitCode = 0;
-    } else if (trimmed.startsWith('git diff')) {
-      output = patchApplied
-        ? [
-            `\x1b[36mdiff --git a/src/proxy/stream-handler.ts b/src/proxy/stream-handler.ts\x1b[0m`,
-            `\x1b[90mindex 8f4e2a1..c91d4b0 100644\x1b[0m`,
-            `--- a/src/proxy/stream-handler.ts`,
-            `+++ b/src/proxy/stream-handler.ts`,
-            `\x1b[36m@@ -139,7 +139,10 @@ export async function pipeChunk(ctx: EdgeStreamContext, chunk: Uint8Array) {\x1b[0m`,
-            `   const { responseStream, abortSignal } = ctx;`,
-            `\x1b[31m-  if (!ctx.headersSent) {\x1b[0m`,
-            `\x1b[31m-    responseStream.flushHeaders();\x1b[0m`,
-            `\x1b[32m+  if (abortSignal?.aborted || !responseStream || responseStream.destroyed) {\x1b[0m`,
-            `\x1b[32m+    return { dropped: true, reason: 'CLIENT_SOCKET_CLOSED' };\x1b[0m`,
-            `\x1b[32m+  }\x1b[0m`,
-            `\x1b[32m+  if (!ctx.headersSent && typeof responseStream.flushHeaders === 'function') {\x1b[0m`,
-            `\x1b[32m+    responseStream.flushHeaders();\x1b[0m`,
-            `     ctx.headersSent = true;`,
-            `   }`,
-          ].join('\n')
-        : `\x1b[33mWARN: No unstaged changes in working tree (${branch}). Apply patch to view diff.\x1b[0m`;
-    } else if (trimmed.startsWith('gh pr create')) {
-      output = [
-        `\x1b[36mCreating pull request for ${branch} into main in ${repo}\x1b[0m`,
-        `\x1b[1;32m✓ Pull request #419 created: https://github.com/${repo}/pull/419\x1b[0m`,
-        `\x1b[32m✓ Linked incident ticket auto-tagged for closure on merge\x1b[0m`,
-        `\x1b[33m⚠ GitHub Actions workflow 'Edge Runtime CI' triggered (queued -> running)\x1b[0m`,
-      ].join('\n');
-    } else if (trimmed.toLowerCase().startsWith('curl') || trimmed.toLowerCase().startsWith('invoke-webrequest') || trimmed.toLowerCase().startsWith('iwr')) {
-      const includeHeaders = trimmed.toLowerCase().includes('-i') || trimmed.toLowerCase().includes('--include') || trimmed.toLowerCase().includes('invoke-webrequest');
-      let userAgent = 'curl/8.4.0';
-      const uaMatch = trimmed.match(/-A\s+"([^"]+)"/i) || trimmed.match(/-A\s+([^\s]+)/i) || trimmed.match(/--user-agent\s+"([^"]+)"/i) || trimmed.match(/--user-agent\s+([^\s]+)/i);
-      if (uaMatch) {
-        userAgent = uaMatch[1];
-      }
-      let method = 'GET';
-      const xMatch = trimmed.match(/-X\s+([A-Z]+)/i);
-      if (xMatch) {
-        method = xMatch[1].toUpperCase();
-      }
-      let url = 'https://api.nerve.dev/v1/security/probe';
-      const words = trimmed.split(/\s+/);
-      const possibleUrl = words.find(w => w.startsWith('http://') || w.startsWith('https://') || w.includes('localhost') || w.includes('.dev') || w.includes('.app'));
-      if (possibleUrl) {
-        url = possibleUrl;
+    }
+  }
+  const psOrPyHeaderRegex = /["']([A-Za-z0-9-]+)["']\s*[=:]\s*["']([^"']+)["']/g;
+  while ((hMatch = psOrPyHeaderRegex.exec(trimmed)) !== null) {
+    const k = hMatch[1].trim();
+    const v = hMatch[2].trim();
+    if (k && k.toLowerCase() !== 'host') {
+      requestHeaders[k] = v;
+    }
+  }
+
+  // Extract request body (-d / --data / -Body)
+  let bodyPayload: string | undefined;
+  const bodyMatch =
+    trimmed.match(/(?:-d|--data|--data-raw|-Body)\s+'([^']*)'/i) ||
+    trimmed.match(/(?:-d|--data|--data-raw|-Body)\s+"([^"]*)"/i);
+  if (bodyMatch) {
+    bodyPayload = bodyMatch[1];
+    if (method === 'GET') method = 'POST';
+  }
+
+  // Extract Target URL
+  let rawTarget = '';
+  const explicitUrlMatch =
+    trimmed.match(/-Uri\s+["']([^"']+)["']/i) ||
+    trimmed.match(/-Uri\s+([^\s|;]+)/i) ||
+    trimmed.match(/Request\(\s*["']([^"']+)["']/i) ||
+    trimmed.match(/urlopen\(\s*["']([^"']+)["']/i) ||
+    trimmed.match(/https?:\/\/[^\s"'`)\];}]+/i);
+
+  if (explicitUrlMatch) {
+    rawTarget = (explicitUrlMatch[1] || explicitUrlMatch[0] || '').replace(/['"]/g, '').trim();
+  } else {
+    const tokens = trimmed.split(/\s+/);
+    const domainToken = tokens.find(
+      (t) =>
+        !t.startsWith('-') &&
+        /\.[a-z]{2,}(?:\/|$)/i.test(t.replace(/['"]/g, '')) &&
+        !t.toLowerCase().endsWith('.exe')
+    );
+    if (domainToken) {
+      rawTarget = domainToken.replace(/['"]/g, '');
+    }
+  }
+
+  if (!rawTarget) {
+    return {
+      output: isPowerShell
+        ? `\x1b[31mInvoke-WebRequest : Cannot process command because of one or more missing mandatory parameters: Uri.\x1b[0m`
+        : `\x1b[31mcurl: (3) URL rejected: No target URL specified.\x1b[0m`,
+      exitCode: 1,
+    };
+  }
+
+  try {
+    let currentUrl = rawTarget;
+    let response: globalThis.Response | null = null;
+    for (let hop = 0; hop <= 5; hop++) {
+      const validated = await validateSafeExternalTarget(currentUrl);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      try {
+        response = await fetch(validated.url.toString(), {
+          method,
+          headers: requestHeaders,
+          body: method !== 'GET' && method !== 'HEAD' ? bodyPayload : undefined,
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
       }
 
-      const headerLines = [
-        `\x1b[32mHTTP/1.1 200 OK\x1b[0m`,
-        `\x1b[36mDate:\x1b[0m ${new Date().toUTCString()}`,
-        `\x1b[36mServer:\x1b[0m Nerve-Edge/2.4 (Secure Enclave)`,
-        `\x1b[36mX-Frame-Options:\x1b[0m DENY`,
-        `\x1b[36mX-Content-Type-Options:\x1b[0m nosniff`,
-        `\x1b[36mStrict-Transport-Security:\x1b[0m max-age=31536000; includeSubDomains`,
-        `\x1b[36mX-Client-User-Agent:\x1b[0m ${userAgent}`,
-        `\x1b[36mContent-Type:\x1b[0m application/json; charset=utf-8`,
-        `\x1b[90mCF-Ray:\x1b[0m 8a7b3c2d1e0f492a-LHR`,
-        ``,
-      ];
-
-      const bodyJson = JSON.stringify({
-        protocol: 'nerve.security.anchor.v1',
-        status: 'SECURE',
-        targetUrl: url,
-        method: method,
-        userAgent: userAgent,
-        architecturalSecurity: 'PASSED',
-        p2pEnclaveActive: true,
-        timestamp: new Date().toISOString()
-      }, null, 2);
-
-      output = includeHeaders ? [...headerLines, bodyJson].join('\n') : bodyJson;
-      exitCode = 0;
-    } else if (trimmed.toLowerCase().startsWith('anchor test') || trimmed.toLowerCase().startsWith('anchor verify')) {
-      output = [
-        `\x1b[36mRunning Anchor architectural security & zero-knowledge circuit test suite...\x1b[0m`,
-        `\x1b[32m✔\x1b[0m verify_mutual_trust_graph_zk_proof (142ms)`,
-        `\x1b[32m✔\x1b[0m enforce_aes_gcm_256_p2p_enclave_isolation (98ms)`,
-        `\x1b[32m✔\x1b[0m validate_proof_of_work_commit_threshold (64ms)`,
-        ``,
-        `\x1b[1;32mAnchor Test Result: ALL 3 SECURITY SUITES PASSED (304ms)\x1b[0m`
-      ].join('\n');
-      exitCode = 0;
-    } else if (trimmed.toLowerCase().startsWith('security audit') || trimmed.toLowerCase().startsWith('npm audit')) {
-      output = [
-        `\x1b[36mRunning Nerve Architectural Security & Dependency Audit...\x1b[0m`,
-        `\x1b[32m0 vulnerabilities found\x1b[0m across 142 inspected packages.`,
-        `\x1b[36mEnclave Integrity:\x1b[0m Verified (SHA-256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)`,
-        `\x1b[32mStatus:\x1b[0m Architecture is robust and fully hardened for production deployment.`
-      ].join('\n');
-      exitCode = 0;
-    } else if (trimmed.toLowerCase().startsWith('jwt decode')) {
-      output = [
-        `\x1b[36m--- JWT Header ---\x1b[0m`,
-        `{\x1b[32m"alg"\x1b[0m: "HS256", \x1b[32m"typ"\x1b[0m: "JWT"}\x1b[0m`,
-        `\x1b[36m--- JWT Payload ---\x1b[0m`,
-        `{\x1b[32m"sub"\x1b[0m: "usr_nerve_secure_enclave", \x1b[32m"role"\x1b[0m: "architectural_auditor", \x1b[32m"enclave"\x1b[0m: "verified", \x1b[32m"exp"\x1b[0m: 1893456000}\x1b[0m`,
-        `\x1b[32mSignature Verified Successfully (HMAC-SHA256)\x1b[0m`
-      ].join('\n');
-      exitCode = 0;
-    } else if (trimmed.toLowerCase().startsWith('ssl check') || trimmed.toLowerCase().startsWith('openssl')) {
-      output = [
-        `\x1b[36mConnecting to nerve.dev:443 (TLSv1.3 / Cipher: TLS_AES_256_GCM_SHA384)...\x1b[0m`,
-        `\x1b[32m✔ Certificate Chain Valid\x1b[0m (Issuer: Let's Encrypt Authority X3)`,
-        `\x1b[32m✔ Subject:\x1b[0m *.nerve.dev, nerve.dev`,
-        `\x1b[32m✔ Validity:\x1b[0m Expires June 1, 2027 (Remaining: 392 days)`,
-        `\x1b[32m✔ OCSP Stapling:\x1b[0m Active & Verified`
-      ].join('\n');
-      exitCode = 0;
-    } else if (trimmed.toLowerCase().startsWith('netstat') || trimmed.toLowerCase().startsWith('ss')) {
-      output = [
-        `\x1b[36mActive Internet Connections (Servers and Established)\x1b[0m`,
-        `Proto Local Address          Foreign Address          State       PID/Program name`,
-        `tcp   127.0.0.1:3000         0.0.0.0:*                LISTEN      3000/node-express`,
-        `tcp6  ::1:3000               :::*                     LISTEN      3000/node-express`,
-        `udp   0.0.0.0:3478           0.0.0.0:*                ESTABLISHED 1420/nerve-turn-relay`,
-        `tcp   192.168.1.50:54322     192.0.2.1:443            ESTABLISHED 4120/webrtc-e2ee`
-      ].join('\n');
-      exitCode = 0;
-    } else if (trimmed.toLowerCase().startsWith('get-process') || trimmed.toLowerCase().startsWith('ps')) {
-      output = [
-        `Handles  NPM(k)    PM(k)      WS(k)   CPU(s)     Id ProcessName`,
-        `-------  -----    -----      -----   ------     -- -----------`,
-        `    242     14    48200      62400     1.24   3000 node (Nerve Server)`,
-        `    180     11    34100      45200     0.82   3001 vite (Dev Middleware)`,
-        `    115      8    21400      28900     0.45   1420 nerve-turn-relay`,
-      ].join('\n');
-      exitCode = 0;
-    } else if (trimmed.toLowerCase().startsWith('test-connection') || trimmed.toLowerCase().startsWith('ping')) {
-      output = [
-        `\x1b[36mPinging nerve.dev [192.0.2.1] with 32 bytes of data:\x1b[0m`,
-        `Reply from 192.0.2.1: bytes=32 time=4ms TTL=57`,
-        `Reply from 192.0.2.1: bytes=32 time=3ms TTL=57`,
-        `Reply from 192.0.2.1: bytes=32 time=5ms TTL=57`,
-        `\x1b[32mPing statistics for 192.0.2.1: Packets: Sent = 3, Received = 3, Lost = 0 (0% loss)\x1b[0m`,
-      ].join('\n');
-      exitCode = 0;
-    } else {
-      output = [
-        `\x1b[36mcodespace@${repo.split('/')[1] || 'dev'}:${branch}$ ${trimmed}\x1b[0m`,
-        `\x1b[32m✓ Executed command in container [cs-${crypto.randomBytes(3).toString('hex')}] · exit 0\x1b[0m`,
-      ].join('\n');
+      if (
+        followRedirects &&
+        response.status >= 300 &&
+        response.status < 400
+      ) {
+        const location = response.headers.get('location');
+        if (!location) break;
+        currentUrl = new URL(location, validated.url).toString();
+        continue;
+      }
+      break;
     }
 
-    return { output, exitCode };
+    if (!response) {
+      return { output: `\x1b[31mNo response received from target.\x1b[0m`, exitCode: 1 };
+    }
+
+    const statusLine = `HTTP/1.1 ${response.status} ${response.statusText || ''}`.trim();
+    const headerEntries: Array<[string, string]> = [];
+    response.headers.forEach((value, key) => {
+      headerEntries.push([key, value]);
+    });
+
+    const maxBytes = 65536;
+    let bodyText = '';
+    if (method !== 'HEAD') {
+      const arrayBuf = await response.arrayBuffer();
+      const rawBytes = new Uint8Array(arrayBuf);
+      const sliced = rawBytes.byteLength > maxBytes ? rawBytes.slice(0, maxBytes) : rawBytes;
+      bodyText = new TextDecoder('utf-8', { fatal: false }).decode(sliced);
+      if (rawBytes.byteLength > maxBytes) {
+        bodyText += `\n\n[... truncated at ${maxBytes} bytes (total ${rawBytes.byteLength} bytes) ...]`;
+      }
+    }
+
+    if (isPython) {
+      if (response.status >= 400) {
+        return {
+          output: `\x1b[31murllib.error.HTTPError: HTTP Error ${response.status}: ${response.statusText}\x1b[0m`,
+          exitCode: 1,
+        };
+      }
+      return {
+        output: bodyText,
+        exitCode: 0,
+      };
+    }
+
+    if (isPowerShell) {
+      const headersBlock = headerEntries
+        .map(([k, v]) => `  ${k}: ${v}`)
+        .join('\n');
+      const wantsSelect = lower.includes('select-object');
+      const wantsContent = !wantsSelect || /\bcontent\b/i.test(trimmed);
+      const wantsHeaders = !wantsSelect || /\bheaders\b/i.test(trimmed);
+      const wantsStatus = !wantsSelect || /\bstatuscode\b/i.test(trimmed);
+
+      const psLines: string[] = [];
+      if (wantsStatus) {
+        psLines.push(`StatusCode        : ${response.status}`);
+        psLines.push(`StatusDescription : ${response.statusText || 'OK'}`);
+      }
+      if (wantsHeaders) {
+        psLines.push(`Headers           : {`);
+        psLines.push(headersBlock);
+        psLines.push(`}`);
+      }
+      if (wantsContent) {
+        psLines.push(`RawContentLength  : ${Buffer.byteLength(bodyText, 'utf8')}`);
+        psLines.push(`Content           :`);
+        psLines.push(bodyText);
+      }
+      return {
+        output: psLines.join('\n'),
+        exitCode: response.ok ? 0 : 1,
+      };
+    }
+
+    // Standard curl / curl.exe output
+    if (includeHeaders) {
+      const formattedHeaders = headerEntries.map(([k, v]) => `${k}: ${v}`);
+      const parts = [statusLine, ...formattedHeaders];
+      if (!isHeadOnly) {
+        parts.push('', bodyText);
+      }
+      return {
+        output: parts.join('\n'),
+        exitCode: 0,
+      };
+    }
+
+    return {
+      output: bodyText,
+      exitCode: 0,
+    };
+  } catch (err: any) {
+    const message = err?.name === 'AbortError'
+      ? `Operation timed out after 12000ms connecting to ${rawTarget}`
+      : err?.message || String(err);
+    const errPrefix = isPowerShell
+      ? 'Invoke-WebRequest :'
+      : isPython
+      ? 'urllib.error.URLError:'
+      : 'curl:';
+    return {
+      output: `\x1b[31m${errPrefix} ${message}\x1b[0m`,
+      exitCode: 1,
+    };
+  }
+};
+
+const executeRealTlsCheck = async (
+  trimmed: string
+): Promise<{ output: string; exitCode: number }> => {
+  const hostMatch =
+    trimmed.match(/-connect\s+([^\s:]+)(?::(\d+))?/i) ||
+    trimmed.match(/(?:ssl\s+check|openssl(?:\s+s_client)?)\s+([^\s]+)/i);
+  const rawTarget = hostMatch?.[1] || '';
+  if (!rawTarget) {
+    return {
+      output: `\x1b[31mUsage: ssl check <hostname|url> (e.g. ssl check eos.stegverse.org)\x1b[0m`,
+      exitCode: 1,
+    };
+  }
+  const port = hostMatch?.[2] ? Number(hostMatch[2]) : 443;
+  try {
+    const { url, resolvedIps } = await validateSafeExternalTarget(rawTarget);
+    const hostname = url.hostname;
+    const certInfo = await new Promise<{
+      protocol: string | null;
+      cipher: tls.CipherNameAndProtocol;
+      authorized: boolean;
+      authorizationError: Error | undefined;
+      cert: tls.DetailedPeerCertificate;
+    }>((resolve, reject) => {
+      const socket = tls.connect(
+        {
+          host: hostname,
+          port,
+          servername: hostname,
+          rejectUnauthorized: false,
+          timeout: 8000,
+        },
+        () => {
+          const cert = socket.getPeerCertificate(true);
+          const result = {
+            protocol: socket.getProtocol(),
+            cipher: socket.getCipher(),
+            authorized: socket.authorized,
+            authorizationError: socket.authorizationError,
+            cert,
+          };
+          socket.end();
+          resolve(result);
+        }
+      );
+      socket.on('timeout', () => {
+        socket.destroy(new Error(`TLS handshake timed out for ${hostname}:${port}`));
+      });
+      socket.on('error', (err) => reject(err));
+    });
+
+    const subjectCN = certInfo.cert?.subject?.CN || hostname;
+    const issuerCN = certInfo.cert?.issuer?.CN || certInfo.cert?.issuer?.O || 'Unknown CA';
+    return {
+      output: [
+        `\x1b[36mConnected to ${hostname}:${port} (${resolvedIps[0]}) · ${certInfo.protocol || 'TLS'} / ${certInfo.cipher?.name || 'unknown'}\x1b[0m`,
+        certInfo.authorized
+          ? `\x1b[32m✔ Certificate Verified\x1b[0m (Issuer: ${issuerCN})`
+          : `\x1b[33m⚠ Certificate Verification Warning:\x1b[0m ${String(certInfo.authorizationError || 'Untrusted')}`,
+        `  Subject:      ${subjectCN}`,
+        `  Valid From:   ${certInfo.cert?.valid_from || 'N/A'}`,
+        `  Valid To:     ${certInfo.cert?.valid_to || 'N/A'}`,
+        `  SHA-256 FP:   ${certInfo.cert?.fingerprint256 || 'N/A'}`,
+        ...(certInfo.cert?.subjectaltname ? [`  SANs:         ${certInfo.cert.subjectaltname}`] : []),
+      ].join('\n'),
+      exitCode: certInfo.authorized ? 0 : 1,
+    };
+  } catch (err: any) {
+    return {
+      output: `\x1b[31mTLS probe error: ${err?.message || String(err)}\x1b[0m`,
+      exitCode: 1,
+    };
+  }
+};
+
+const executeRealPingCheck = async (
+  trimmed: string
+): Promise<{ output: string; exitCode: number }> => {
+  const tokens = trimmed.split(/\s+/).filter((t) => !t.startsWith('-'));
+  const rawTarget = tokens[1] || '';
+  if (!rawTarget) {
+    return {
+      output: `\x1b[31mUsage: ping <hostname> (or Test-Connection <hostname>)\x1b[0m`,
+      exitCode: 1,
+    };
+  }
+  try {
+    const { url, resolvedIps } = await validateSafeExternalTarget(rawTarget);
+    const targetIp = resolvedIps[0];
+    const rtts: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const start = performance.now();
+      await new Promise<void>((resolve, reject) => {
+        const sock = net.createConnection({ host: url.hostname, port: 443, timeout: 4000 }, () => {
+          sock.destroy();
+          resolve();
+        });
+        sock.on('timeout', () => {
+          sock.destroy(new Error('Connection timed out'));
+        });
+        sock.on('error', (err) => reject(err));
+      });
+      rtts.push(Math.round((performance.now() - start) * 10) / 10);
+    }
+    const avg = Math.round((rtts.reduce((a, b) => a + b, 0) / rtts.length) * 10) / 10;
+    return {
+      output: [
+        `\x1b[36mTCP/443 Reachability check for ${url.hostname} [${targetIp}]:\x1b[0m`,
+        ...rtts.map((ms, idx) => `Probe ${idx + 1}: connected to ${targetIp}:443 time=${ms}ms`),
+        `\x1b[32mStats for ${url.hostname}: Sent = 3, Received = 3, Loss = 0% (avg ${avg}ms)\x1b[0m`,
+      ].join('\n'),
+      exitCode: 0,
+    };
+  } catch (err: any) {
+    return {
+      output: `\x1b[31mPing failed for ${rawTarget}: ${err?.message || String(err)}\x1b[0m`,
+      exitCode: 1,
+    };
+  }
+};
+
+const getRealRuntimeTelemetry = () => {
+  const mem = process.memoryUsage();
+  const memoryMb = Math.max(1, Math.round(mem.rss / (1024 * 1024)));
+  const memoryLimitMb = Math.max(memoryMb, Math.round(os.totalmem() / (1024 * 1024)));
+  const cpuCount = Math.max(1, os.cpus().length);
+  const load1m = os.loadavg()[0] || 0;
+  const cpuPercent = Math.min(100, Math.max(1, Math.round((load1m / cpuCount) * 100)));
+  return {
+    cpuPercent,
+    memoryMb,
+    memoryLimitMb,
+    pid: process.pid,
+    uptimeSeconds: Math.round(process.uptime()),
+    status: 'RUNNING',
+  };
+};
+
+const executeRealAnchorAudit = async (
+  trimmed: string,
+  fallbackTargetUrl?: string
+): Promise<{ output: string; exitCode: number }> => {
+  const urlMatch = trimmed.match(/https?:\/\/[^\s"'`]+/i);
+  const domainMatch = !urlMatch
+    ? trimmed
+        .split(/\s+/)
+        .slice(2)
+        .find((t) => !t.startsWith('-') && /\.[a-z]{2,}/i.test(t))
+    : null;
+  const rawTarget = (urlMatch?.[0] || domainMatch || fallbackTargetUrl || '').trim();
+
+  if (!rawTarget) {
+    return {
+      output: `\x1b[31mUsage: anchor test <https://target-url> (e.g. anchor test https://eos.stegverse.org/anchor/test)\x1b[0m`,
+      exitCode: 1,
+    };
+  }
+
+  const startedAt = Date.now();
+  try {
+    const { url, resolvedIps } = await validateSafeExternalTarget(rawTarget);
+    const findings: string[] = [];
+    let passCount = 0;
+    let warnCount = 0;
+    let failCount = 0;
+
+    const record = (status: 'PASS' | 'WARN' | 'FAIL', label: string, detail: string) => {
+      if (status === 'PASS') {
+        passCount++;
+        findings.push(`  \x1b[32m[PASS]\x1b[0m ${label}: ${detail}`);
+      } else if (status === 'WARN') {
+        warnCount++;
+        findings.push(`  \x1b[33m[WARN]\x1b[0m ${label}: ${detail}`);
+      } else {
+        failCount++;
+        findings.push(`  \x1b[31m[FAIL]\x1b[0m ${label}: ${detail}`);
+      }
+    };
+
+    // 1. Live HTTP/HTTPS Probe & Header Inspection
+    const httpStart = performance.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    let resp: globalThis.Response;
+    try {
+      resp = await fetch(url.toString(), {
+        method: 'GET',
+        headers: { 'User-Agent': 'anchor-test-client/1.0', Accept: '*/*' },
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    const httpMs = Math.round(performance.now() - httpStart);
+
+    if (url.protocol === 'https:') {
+      record('PASS', 'HTTPS Transport', `Active (${url.toString()})`);
+    } else {
+      record('FAIL', 'HTTPS Transport', `Plaintext http:// target used`);
+    }
+
+    if (resp.status >= 200 && resp.status < 400) {
+      record('PASS', 'Endpoint Reachability', `HTTP ${resp.status} ${resp.statusText || 'OK'} (${httpMs}ms)`);
+    } else {
+      record('FAIL', 'Endpoint Reachability', `HTTP ${resp.status} ${resp.statusText || ''} (${httpMs}ms)`);
+    }
+
+    const hsts = resp.headers.get('strict-transport-security');
+    const csp = resp.headers.get('content-security-policy');
+    const xfo = resp.headers.get('x-frame-options');
+    const xcto = resp.headers.get('x-content-type-options');
+    const refPol = resp.headers.get('referrer-policy');
+    const serverHdr = resp.headers.get('server');
+    const poweredBy = resp.headers.get('x-powered-by');
+    const cfRay = resp.headers.get('cf-ray');
+
+    if (hsts) record('PASS', 'HSTS', hsts);
+    else record('WARN', 'HSTS', 'Missing Strict-Transport-Security header');
+
+    if (csp) record('PASS', 'CSP', csp.slice(0, 120));
+    else record('WARN', 'CSP', 'Missing Content-Security-Policy header');
+
+    if (xfo) record('PASS', 'Clickjacking Defense', `X-Frame-Options: ${xfo}`);
+    else record('WARN', 'Clickjacking Defense', 'Missing X-Frame-Options header');
+
+    if (xcto?.toLowerCase() === 'nosniff') record('PASS', 'MIME Sniffing', 'X-Content-Type-Options: nosniff');
+    else record('WARN', 'MIME Sniffing', `X-Content-Type-Options is '${xcto || 'missing'}'`);
+
+    if (refPol) record('PASS', 'Referrer-Policy', refPol);
+    if (poweredBy) record('WARN', 'Tech Disclosure', `X-Powered-By exposed: ${poweredBy}`);
+    if (serverHdr) findings.push(`  \x1b[36m[INFO]\x1b[0m Server Edge: ${serverHdr}${cfRay ? ` (CF-Ray: ${cfRay})` : ''}`);
+
+    // 2. Live TLS Handshake Inspection (if HTTPS)
+    if (url.protocol === 'https:') {
+      const port = url.port ? Number(url.port) : 443;
+      const tlsInfo = await new Promise<{
+        protocol: string | null;
+        cipher: string;
+        authorized: boolean;
+        authErr: string;
+        validTo: string;
+        fp256: string;
+      }>((resolve, reject) => {
+        const sock = tls.connect(
+          { host: url.hostname, port, servername: url.hostname, rejectUnauthorized: false, timeout: 8000 },
+          () => {
+            const cert = sock.getPeerCertificate();
+            const resObj = {
+              protocol: sock.getProtocol(),
+              cipher: sock.getCipher()?.name || 'unknown',
+              authorized: sock.authorized,
+              authErr: String(sock.authorizationError || ''),
+              validTo: cert?.valid_to || '',
+              fp256: cert?.fingerprint256 || '',
+            };
+            sock.end();
+            resolve(resObj);
+          }
+        );
+        sock.on('timeout', () => sock.destroy(new Error('TLS timeout')));
+        sock.on('error', reject);
+      });
+
+      if (tlsInfo.authorized) {
+        record('PASS', 'TLS Certificate', `Trusted (${tlsInfo.protocol} / ${tlsInfo.cipher}, expires ${tlsInfo.validTo})`);
+      } else {
+        record('FAIL', 'TLS Certificate', `Untrusted (${tlsInfo.authErr || 'verification failed'})`);
+      }
+      if (tlsInfo.fp256) {
+        findings.push(`  \x1b[36m[INFO]\x1b[0m Cert SHA-256: ${tlsInfo.fp256}`);
+      }
+    }
+
+    // 3. Live DNS & CAA Check
+    findings.push(`  \x1b[36m[INFO]\x1b[0m DNS Resolved: ${resolvedIps.join(', ')}`);
+    try {
+      const caa = await dns.promises.resolveCaa(url.hostname);
+      if (caa.length > 0) {
+        record('PASS', 'DNS CAA Record', caa.map((c) => c.issue || c.issuewild || JSON.stringify(c)).join(', '));
+      }
+    } catch {
+      // CAA optional
+    }
+
+    const totalMs = Date.now() - startedAt;
+    const summaryColor = failCount > 0 ? '\x1b[1;31m' : warnCount > 0 ? '\x1b[1;33m' : '\x1b[1;32m';
+    return {
+      output: [
+        `\x1b[36mLive Architectural & Endpoint Audit: ${url.toString()}\x1b[0m`,
+        ...findings,
+        ``,
+        `${summaryColor}Audit Complete (${totalMs}ms): ${passCount} passed · ${warnCount} warnings · ${failCount} failed\x1b[0m`,
+      ].join('\n'),
+      exitCode: failCount > 0 ? 1 : 0,
+    };
+  } catch (err: any) {
+    return {
+      output: `\x1b[31manchor test failed for '${rawTarget}': ${err?.message || String(err)}\x1b[0m`,
+      exitCode: 1,
+    };
+  }
+};
+
+const executeRealSecurityAudit = async (
+  trimmed: string,
+  repo: string,
+  branch: string,
+  fallbackTargetUrl?: string,
+  githubToken?: string
+): Promise<{ output: string; exitCode: number }> => {
+  const urlMatch = trimmed.match(/https?:\/\/[^\s"'`]+/i);
+  const withoutUrls = trimmed.replace(/https?:\/\/[^\s"'`]+/gi, '');
+  const repoArgMatch = withoutUrls.match(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\b/);
+  const domainArgMatch =
+    !urlMatch && !repoArgMatch
+      ? withoutUrls
+          .split(/\s+/)
+          .slice(2)
+          .find((t) => !t.startsWith('-') && /\.[a-z]{2,}$/i.test(t))
+      : undefined;
+  const explicitTargetUrl =
+    urlMatch?.[0] || domainArgMatch || (!repo.includes('/') ? fallbackTargetUrl : undefined);
+
+  // Mode 1: Live Web/API Endpoint Security Audit (CORS, Cookies, Headers, Methods, TLS)
+  if (explicitTargetUrl && !repoArgMatch) {
+    try {
+      const { url, resolvedIps } = await validateSafeExternalTarget(explicitTargetUrl);
+      const untrustedOrigin = 'https://untrusted-audit-check.invalid';
+      const [getRes, optRes] = await Promise.all([
+        fetch(url.toString(), {
+          method: 'GET',
+          headers: { 'User-Agent': 'Nerve-Security-Auditor/1.0', Origin: untrustedOrigin },
+          redirect: 'manual',
+        }),
+        fetch(url.toString(), {
+          method: 'OPTIONS',
+          headers: { 'User-Agent': 'Nerve-Security-Auditor/1.0', Origin: untrustedOrigin },
+          redirect: 'manual',
+        }).catch(() => null),
+      ]);
+
+      const lines: string[] = [
+        `\x1b[36mLive Web & API Security Audit: ${url.toString()} (${resolvedIps[0]})\x1b[0m`,
+      ];
+      let issues = 0;
+
+      const acao = getRes.headers.get('access-control-allow-origin');
+      const acac = getRes.headers.get('access-control-allow-credentials');
+      if (acao === untrustedOrigin && acac?.toLowerCase() === 'true') {
+        issues++;
+        lines.push(`  \x1b[31m[HIGH]\x1b[0m Arbitrary Origin CORS reflection with Allow-Credentials: true`);
+      } else if (acao === '*') {
+        lines.push(`  \x1b[33m[INFO]\x1b[0m Wildcard CORS Access-Control-Allow-Origin: *`);
+      } else {
+        lines.push(`  \x1b[32m[PASS]\x1b[0m CORS does not reflect untrusted Origin (${acao || 'no ACAO header'})`);
+      }
+
+      if (optRes) {
+        const allowMethods = optRes.headers.get('allow') || optRes.headers.get('access-control-allow-methods');
+        lines.push(`  \x1b[36m[INFO]\x1b[0m OPTIONS Status: ${optRes.status}${allowMethods ? ` · Allow: ${allowMethods}` : ''}`);
+      }
+
+      const setCookies = typeof (getRes.headers as any).getSetCookie === 'function'
+        ? (getRes.headers as any).getSetCookie() as string[]
+        : getRes.headers.get('set-cookie')
+        ? [getRes.headers.get('set-cookie') as string]
+        : [];
+      if (setCookies.length === 0) {
+        lines.push(`  \x1b[32m[PASS]\x1b[0m No Set-Cookie headers emitted on unauthenticated probe`);
+      } else {
+        for (const ck of setCookies) {
+          const name = ck.split('=')[0];
+          const hasSecure = /;\s*secure\b/i.test(ck);
+          const hasHttpOnly = /;\s*httponly\b/i.test(ck);
+          const hasSameSite = /;\s*samesite=/i.test(ck);
+          if (!hasSecure || !hasHttpOnly) {
+            issues++;
+            lines.push(`  \x1b[33m[WARN]\x1b[0m Cookie '${name}' missing flags: ${!hasSecure ? 'Secure ' : ''}${!hasHttpOnly ? 'HttpOnly ' : ''}${!hasSameSite ? 'SameSite' : ''}`);
+          } else {
+            lines.push(`  \x1b[32m[PASS]\x1b[0m Cookie '${name}' has Secure & HttpOnly flags`);
+          }
+        }
+      }
+
+      const missingHeaders = ['strict-transport-security', 'content-security-policy', 'x-content-type-options', 'x-frame-options']
+        .filter((h) => !getRes.headers.get(h));
+      if (missingHeaders.length > 0) {
+        lines.push(`  \x1b[33m[WARN]\x1b[0m Missing recommended headers: ${missingHeaders.join(', ')}`);
+      } else {
+        lines.push(`  \x1b[32m[PASS]\x1b[0m All baseline security headers present`);
+      }
+
+      lines.push(
+        issues > 0
+          ? `\x1b[33mAudit finished with ${issues} finding(s) requiring review.\x1b[0m`
+          : `\x1b[32mAudit finished: 0 high-risk endpoint findings.\x1b[0m`
+      );
+      return { output: lines.join('\n'), exitCode: issues > 0 ? 1 : 0 };
+    } catch (err: any) {
+      return {
+        output: `\x1b[31msecurity audit failed for '${explicitTargetUrl}': ${err?.message || String(err)}\x1b[0m`,
+        exitCode: 1,
+      };
+    }
+  }
+
+  // Mode 2: Real Dependency & Repository Security Audit via GitHub + OSV.dev
+  const targetRepo = repoArgMatch?.[1] || repo;
+  const ghHeaders: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'Nerve-Work-Surface',
+  };
+  if (githubToken) ghHeaders.Authorization = `Bearer ${githubToken}`;
+
+  let pkgText = '';
+  let sourceLabel = '';
+  let repoTreeWarnings: string[] = [];
+
+  if (targetRepo.includes('/')) {
+    try {
+      const rawUrl = `https://raw.githubusercontent.com/${targetRepo}/${encodeURIComponent(branch)}/package.json`;
+      const rawRes = await fetch(rawUrl, { headers: githubToken ? { Authorization: `Bearer ${githubToken}`, 'User-Agent': 'Nerve-Work-Surface' } : { 'User-Agent': 'Nerve-Work-Surface' } });
+      if (rawRes.ok) {
+        pkgText = await rawRes.text();
+        sourceLabel = `${targetRepo}@${branch}/package.json`;
+      }
+      const treeRes = await fetch(
+        `https://api.github.com/repos/${targetRepo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+        { headers: ghHeaders }
+      );
+      if (treeRes.ok) {
+        const treeJson: any = await treeRes.json();
+        const paths: string[] = Array.isArray(treeJson?.tree) ? treeJson.tree.map((i: any) => String(i.path || '')) : [];
+        const envFiles = paths.filter((p) => /(^|\/)\.env(\.[^/]+)?$/i.test(p) && !p.endsWith('.example') && !p.endsWith('.sample'));
+        if (envFiles.length > 0) {
+          repoTreeWarnings.push(`\x1b[31m[CRITICAL]\x1b[0m Committed .env file(s) detected in tree: ${envFiles.join(', ')}`);
+        }
+        const hasWorkflows = paths.some((p) => p.startsWith('.github/workflows/'));
+        const hasSecurityMd = paths.some((p) => /^security\.md$/i.test(p));
+        const hasLockfile = paths.some((p) => /^(package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$/i.test(p));
+        repoTreeWarnings.push(
+          hasLockfile
+            ? `\x1b[32m[PASS]\x1b[0m Dependency lockfile present`
+            : `\x1b[33m[WARN]\x1b[0m No npm/pnpm/yarn lockfile found at repo root`
+        );
+        repoTreeWarnings.push(
+          hasWorkflows
+            ? `\x1b[32m[PASS]\x1b[0m GitHub Actions workflows configured`
+            : `\x1b[33m[WARN]\x1b[0m No .github/workflows CI definitions found`
+        );
+        if (hasSecurityMd) repoTreeWarnings.push(`\x1b[32m[PASS]\x1b[0m SECURITY.md policy present`);
+      }
+    } catch (err: any) {
+      return {
+        output: `\x1b[31mFailed to inspect repository '${targetRepo}': ${err?.message || String(err)}\x1b[0m`,
+        exitCode: 1,
+      };
+    }
+  } else {
+    const localPkgPath = path.join(process.cwd(), 'package.json');
+    if (fs.existsSync(localPkgPath)) {
+      pkgText = fs.readFileSync(localPkgPath, 'utf8');
+      sourceLabel = 'local workspace package.json';
+    }
+  }
+
+  if (!pkgText) {
+    return {
+      output: `\x1b[33mNo package.json found for '${targetRepo}'. Provide a target URL (e.g. security audit https://example.com) or an npm-based owner/repo.\x1b[0m`,
+      exitCode: repoTreeWarnings.some((w) => w.includes('[CRITICAL]')) ? 1 : 0,
+    };
+  }
+
+  try {
+    const pkgJson = JSON.parse(pkgText);
+    const pkgSha256 = crypto.createHash('sha256').update(pkgText).digest('hex');
+    const deps = { ...(pkgJson.dependencies || {}), ...(pkgJson.devDependencies || {}) };
+    const allEntries = Object.entries(deps).slice(0, 100);
+    const pinnedEntries: Array<[string, string, string]> = [];
+    for (const [name, rawVer] of allEntries) {
+      const cleanVer = String(rawVer).replace(/^[\^~>=<v\s]+/, '').split(/\s+/)[0];
+      if (/^\d+\.\d+\.\d+/.test(cleanVer)) {
+        pinnedEntries.push([name, String(rawVer), cleanVer]);
+      }
+    }
+
+    const osvQueries = pinnedEntries.map(([name, _rawVer, cleanVer]) => ({
+      package: { ecosystem: 'npm', name },
+      version: cleanVer,
+    }));
+
+    const vulnMatches: Array<{ pkg: string; version: string; ids: string[] }> = [];
+    if (osvQueries.length > 0) {
+      const osvRes = await fetch('https://api.osv.dev/v1/querybatch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ queries: osvQueries }),
+      });
+      if (!osvRes.ok) {
+        return {
+          output: `\x1b[31mOSV vulnerability database returned HTTP ${osvRes.status}\x1b[0m`,
+          exitCode: 1,
+        };
+      }
+      const osvData: any = await osvRes.json();
+      const results: any[] = Array.isArray(osvData?.results) ? osvData.results : [];
+      results.forEach((r, idx) => {
+        if (Array.isArray(r?.vulns) && r.vulns.length > 0) {
+          vulnMatches.push({
+            pkg: pinnedEntries[idx][0],
+            version: pinnedEntries[idx][1],
+            ids: r.vulns.map((v: any) => String(v.id)).slice(0, 5),
+          });
+        }
+      });
+    }
+
+    const skippedCount = allEntries.length - pinnedEntries.length;
+    const lines: string[] = [
+      `\x1b[36mLive OSV.dev Vulnerability & Repo Security Audit: ${sourceLabel}\x1b[0m`,
+      `  Manifest SHA-256: ${pkgSha256}`,
+      `  Packages Queried: ${pinnedEntries.length} pinned semver (OSV.dev live advisory feed${skippedCount > 0 ? `, ${skippedCount} workspace/unpinned skipped` : ''})`,
+      ...repoTreeWarnings.map((w) => `  ${w}`),
+    ];
+
+    if (vulnMatches.length === 0) {
+      lines.push(`  \x1b[32m[PASS]\x1b[0m 0 known OSV advisories matched across ${pinnedEntries.length} queried package versions.`);
+    } else {
+      lines.push(`  \x1b[31m[FAIL]\x1b[0m ${vulnMatches.length} package(s) matched known OSV advisories:`);
+      for (const m of vulnMatches.slice(0, 15)) {
+        lines.push(`    - \x1b[31m${m.pkg}@${m.version}\x1b[0m: ${m.ids.join(', ')}`);
+      }
+    }
+
+    const hasCriticalTreeIssue = repoTreeWarnings.some((w) => w.includes('[CRITICAL]'));
+    return {
+      output: lines.join('\n'),
+      exitCode: vulnMatches.length > 0 || hasCriticalTreeIssue ? 1 : 0,
+    };
+  } catch (err: any) {
+    return {
+      output: `\x1b[31mSecurity audit error: ${err?.message || String(err)}\x1b[0m`,
+      exitCode: 1,
+    };
+  }
+};
+
+const executeRealGitHubOrWorkspaceCommand = async (
+  trimmed: string,
+  repo: string,
+  branch: string,
+  githubToken?: string
+): Promise<{ output: string; exitCode: number } | null> => {
+  const lower = trimmed.toLowerCase();
+  const isGitHubRepo = repo.includes('/') && !repo.startsWith('local/');
+  const ghHeaders: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'Nerve-Work-Surface',
+  };
+  if (githubToken) ghHeaders.Authorization = `Bearer ${githubToken}`;
+
+  if (lower === 'node -v' || lower === 'node --version') {
+    return { output: process.version, exitCode: 0 };
+  }
+
+  if (lower === 'pwd') {
+    return {
+      output: isGitHubRepo ? `https://github.com/${repo}/tree/${branch}` : process.cwd(),
+      exitCode: 0,
+    };
+  }
+
+  if (lower === 'whoami') {
+    if (githubToken) {
+      try {
+        const uRes = await fetch('https://api.github.com/user', { headers: ghHeaders });
+        if (uRes.ok) {
+          const u: any = await uRes.json();
+          if (u?.login) return { output: `${u.login} (GitHub authenticated)`, exitCode: 0 };
+        }
+      } catch {
+        // Fallback to OS user below
+      }
+    }
+    return { output: os.userInfo().username || 'node', exitCode: 0 };
+  }
+
+  // ls / dir
+  if (lower === 'ls' || lower.startsWith('ls ') || lower === 'dir' || lower.startsWith('dir ')) {
+    const rawSub = trimmed.replace(/^(ls|dir)\s*/i, '').trim().replace(/^\/+|\/+$/g, '');
+    if (rawSub.includes('..')) {
+      return { output: `\x1b[31mPath traversal is not permitted.\x1b[0m`, exitCode: 1 };
+    }
+    if (isGitHubRepo) {
+      const encodedSub = rawSub
+        ? '/' + rawSub.split('/').map((s) => encodeURIComponent(s)).join('/')
+        : '';
+      const res = await fetch(
+        `https://api.github.com/repos/${repo}/contents${encodedSub}?ref=${encodeURIComponent(branch)}`,
+        { headers: ghHeaders }
+      );
+      if (!res.ok) {
+        const err: any = await res.json().catch(() => ({}));
+        return {
+          output: `\x1b[31mls: GitHub API ${res.status} — ${err?.message || 'Unable to list path'}\x1b[0m`,
+          exitCode: 1,
+        };
+      }
+      const data: any = await res.json();
+      const items = Array.isArray(data) ? data : [data];
+      const formatted = items.map((item: any) =>
+        item.type === 'dir'
+          ? `\x1b[1;34m${item.name}/\x1b[0m`
+          : `${item.name}  \x1b[90m(${item.size} B)\x1b[0m`
+      );
+      return { output: formatted.join('\n'), exitCode: 0 };
+    } else {
+      const targetDir = path.resolve(process.cwd(), rawSub || '.');
+      const rootWithSep = process.cwd() + path.sep;
+      if (targetDir !== process.cwd() && !targetDir.startsWith(rootWithSep)) {
+        return { output: `\x1b[31mAccess outside workspace root denied.\x1b[0m`, exitCode: 1 };
+      }
+      const entries = fs
+        .readdirSync(targetDir, { withFileTypes: true })
+        .filter((d) => d.name !== '.git' && !d.name.startsWith('.env'));
+      return {
+        output: entries
+          .map((d) => (d.isDirectory() ? `\x1b[1;34m${d.name}/\x1b[0m` : d.name))
+          .join('\n'),
+        exitCode: 0,
+      };
+    }
+  }
+
+  // cat <file>
+  if (lower === 'cat' || lower.startsWith('cat ')) {
+    const targetFile = trimmed.slice(3).trim().replace(/^\/+/, '');
+    if (!targetFile) {
+      return { output: `\x1b[31mUsage: cat <filepath>\x1b[0m`, exitCode: 1 };
+    }
+    if (targetFile.includes('..') || /(^|\/)\.env/i.test(targetFile)) {
+      return { output: `\x1b[31mcat: access denied for '${targetFile}'\x1b[0m`, exitCode: 1 };
+    }
+    if (isGitHubRepo) {
+      const encoded = targetFile.split('/').map((s) => encodeURIComponent(s)).join('/');
+      const rawRes = await fetch(
+        `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/${encoded}`,
+        { headers: githubToken ? { Authorization: `Bearer ${githubToken}`, 'User-Agent': 'Nerve-Work-Surface' } : { 'User-Agent': 'Nerve-Work-Surface' } }
+      );
+      if (!rawRes.ok) {
+        return {
+          output: `\x1b[31mcat: ${targetFile}: HTTP ${rawRes.status} from GitHub\x1b[0m`,
+          exitCode: 1,
+        };
+      }
+      const text = await rawRes.text();
+      return { output: text.slice(0, 65536), exitCode: 0 };
+    } else {
+      const absPath = path.resolve(process.cwd(), targetFile);
+      if (!absPath.startsWith(process.cwd() + path.sep) || !fs.existsSync(absPath)) {
+        return { output: `\x1b[31mcat: ${targetFile}: No such file in workspace\x1b[0m`, exitCode: 1 };
+      }
+      const text = fs.readFileSync(absPath, 'utf8');
+      return { output: text.slice(0, 65536), exitCode: 0 };
+    }
+  }
+
+  // git status / log / branch / diff / show
+  if (lower.startsWith('git ')) {
+    if (isGitHubRepo) {
+      if (lower.startsWith('git status')) {
+        const [repoRes, commitsRes, pullsRes] = await Promise.all([
+          fetch(`https://api.github.com/repos/${repo}`, { headers: ghHeaders }),
+          fetch(`https://api.github.com/repos/${repo}/commits?sha=${encodeURIComponent(branch)}&per_page=3`, { headers: ghHeaders }),
+          fetch(`https://api.github.com/repos/${repo}/pulls?state=open&per_page=5`, { headers: ghHeaders }),
+        ]);
+        if (!repoRes.ok) {
+          const err: any = await repoRes.json().catch(() => ({}));
+          return {
+            output: `\x1b[31mgit status: GitHub API ${repoRes.status} — ${err?.message || repo}\x1b[0m`,
+            exitCode: 1,
+          };
+        }
+        const repoData: any = await repoRes.json();
+        const commits: any[] = commitsRes.ok ? await commitsRes.json() : [];
+        const pulls: any[] = pullsRes.ok ? await pullsRes.json() : [];
+        const headCommit = commits[0];
+        return {
+          output: [
+            `\x1b[36mRepository: ${repoData.full_name} (branch: ${branch}, default: ${repoData.default_branch})\x1b[0m`,
+            `  Stars: ${repoData.stargazers_count} · Open Issues/PRs: ${repoData.open_issues_count} · Open PRs sampled: ${Array.isArray(pulls) ? pulls.length : 0}`,
+            headCommit
+              ? `  HEAD:  ${String(headCommit.sha).slice(0, 7)} — ${String(headCommit.commit?.message || '').split('\n')[0]} (${headCommit.commit?.author?.name || 'unknown'})`
+              : `  HEAD:  No commits returned`,
+          ].join('\n'),
+          exitCode: 0,
+        };
+      }
+      if (lower.startsWith('git log')) {
+        const cRes = await fetch(
+          `https://api.github.com/repos/${repo}/commits?sha=${encodeURIComponent(branch)}&per_page=10`,
+          { headers: ghHeaders }
+        );
+        if (!cRes.ok) {
+          return { output: `\x1b[31mgit log: GitHub API returned ${cRes.status}\x1b[0m`, exitCode: 1 };
+        }
+        const commits: any[] = await cRes.json();
+        return {
+          output: commits
+            .map(
+              (c) =>
+                `\x1b[33m${String(c.sha).slice(0, 7)}\x1b[0m ${String(c.commit?.message || '').split('\n')[0]} \x1b[90m(${c.commit?.author?.name || 'unknown'}, ${c.commit?.author?.date || ''})\x1b[0m`
+            )
+            .join('\n'),
+          exitCode: 0,
+        };
+      }
+      if (lower.startsWith('git branch')) {
+        const bRes = await fetch(`https://api.github.com/repos/${repo}/branches?per_page=30`, { headers: ghHeaders });
+        if (!bRes.ok) {
+          return { output: `\x1b[31mgit branch: GitHub API returned ${bRes.status}\x1b[0m`, exitCode: 1 };
+        }
+        const branches: any[] = await bRes.json();
+        return {
+          output: branches
+            .map((b) => (b.name === branch ? `* \x1b[32m${b.name}\x1b[0m` : `  ${b.name}`))
+            .join('\n'),
+          exitCode: 0,
+        };
+      }
+      if (lower.startsWith('git diff') || lower.startsWith('git show')) {
+        const refArg = trimmed.split(/\s+/)[2] || branch;
+        const diffRes = await fetch(`https://api.github.com/repos/${repo}/commits/${encodeURIComponent(refArg)}`, {
+          headers: { ...ghHeaders, Accept: 'application/vnd.github.diff' },
+        });
+        if (!diffRes.ok) {
+          return { output: `\x1b[31mgit diff: GitHub API returned ${diffRes.status}\x1b[0m`, exitCode: 1 };
+        }
+        const diffText = await diffRes.text();
+        return { output: diffText.slice(0, 65536), exitCode: 0 };
+      }
+    } else if (!isVercelRuntime && fs.existsSync(path.join(process.cwd(), '.git'))) {
+      const subArgs = lower.startsWith('git status')
+        ? ['status', '--short', '--branch']
+        : lower.startsWith('git log')
+        ? ['log', '-n', '10', '--oneline']
+        : lower.startsWith('git branch')
+        ? ['branch']
+        : lower.startsWith('git diff')
+        ? ['diff', '--stat']
+        : null;
+      if (subArgs) {
+        try {
+          const { stdout, stderr } = await execFileAsync('git', subArgs, { cwd: process.cwd(), timeout: 8000 });
+          return { output: (stdout || stderr || 'Clean working tree').trim(), exitCode: 0 };
+        } catch (err: any) {
+          return { output: `\x1b[31mgit error: ${err?.message || String(err)}\x1b[0m`, exitCode: 1 };
+        }
+      }
+    }
+    return {
+      output: `\x1b[31mSelect a GitHub repository (owner/repo) or open a local git repository to run '${trimmed}'.\x1b[0m`,
+      exitCode: 1,
+    };
+  }
+
+  // Real GitHub Actions CI & Check-Runs (or local tsc/lint for local workspace)
+  if (
+    lower.startsWith('npm test') ||
+    lower.startsWith('pnpm test') ||
+    lower.startsWith('vitest') ||
+    lower.startsWith('gh run') ||
+    lower === 'ci status' ||
+    lower.startsWith('npm run build') ||
+    lower.startsWith('tsc')
+  ) {
+    if (isGitHubRepo) {
+      const [runsRes, checksRes] = await Promise.all([
+        fetch(`https://api.github.com/repos/${repo}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=8`, {
+          headers: ghHeaders,
+        }),
+        fetch(`https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}/check-runs`, {
+          headers: ghHeaders,
+        }),
+      ]);
+      if (!runsRes.ok) {
+        const err: any = await runsRes.json().catch(() => ({}));
+        return {
+          output: `\x1b[31mGitHub Actions API ${runsRes.status}: ${err?.message || repo}\x1b[0m`,
+          exitCode: 1,
+        };
+      }
+      const runsData: any = await runsRes.json();
+      const runs: any[] = Array.isArray(runsData?.workflow_runs) ? runsData.workflow_runs : [];
+      const checksData: any = checksRes.ok ? await checksRes.json() : {};
+      const checks: any[] = Array.isArray(checksData?.check_runs) ? checksData.check_runs : [];
+
+      if (runs.length === 0 && checks.length === 0) {
+        return {
+          output: `\x1b[33mNo GitHub Actions workflow runs or check runs recorded for ${repo}@${branch}.\x1b[0m`,
+          exitCode: 1,
+        };
+      }
+
+      const lines: string[] = [
+        `\x1b[36mReal GitHub CI & Check Runs for ${repo}@${branch}:\x1b[0m`,
+      ];
+      let hasFailure = false;
+      for (const r of runs.slice(0, 6)) {
+        const state = r.conclusion || r.status || 'unknown';
+        if (state === 'failure' || state === 'timed_out') hasFailure = true;
+        const badge =
+          state === 'success'
+            ? `\x1b[32m[PASS]\x1b[0m`
+            : state === 'failure' || state === 'timed_out'
+            ? `\x1b[31m[FAIL]\x1b[0m`
+            : `\x1b[33m[${String(state).toUpperCase()}]\x1b[0m`;
+        lines.push(
+          `  ${badge} #${r.run_number || r.id} ${r.name} · commit ${String(r.head_sha || '').slice(0, 7)} · ${r.created_at}`
+        );
+      }
+      for (const c of checks.slice(0, 6)) {
+        const state = c.conclusion || c.status || 'unknown';
+        if (state === 'failure' || state === 'timed_out') hasFailure = true;
+        lines.push(`  Check: ${c.name} -> ${state}`);
+      }
+      return { output: lines.join('\n'), exitCode: hasFailure ? 1 : 0 };
+    } else if (!isVercelRuntime) {
+      const args = lower.startsWith('npm test')
+        ? ['test']
+        : ['exec', '--', 'tsc', '--noEmit'];
+      try {
+        const { stdout, stderr } = await execFileAsync('npm', args, { cwd: process.cwd(), timeout: 25000 });
+        return {
+          output: (stdout || stderr || 'TypeScript / check completed with 0 errors.').trim(),
+          exitCode: 0,
+        };
+      } catch (err: any) {
+        const out = [err?.stdout, err?.stderr, err?.message].filter(Boolean).join('\n');
+        return { output: `\x1b[31m${out || 'Command failed'}\x1b[0m`, exitCode: 1 };
+      }
+    }
+    return {
+      output: `\x1b[33mSelect a GitHub owner/repo to inspect real CI workflow runs.\x1b[0m`,
+      exitCode: 1,
+    };
+  }
+
+  // Real GitHub PR listing & creation
+  if (lower.startsWith('gh pr')) {
+    if (!isGitHubRepo) {
+      return { output: `\x1b[31mgh pr requires a GitHub owner/repo target.\x1b[0m`, exitCode: 1 };
+    }
+    if (lower.startsWith('gh pr list')) {
+      const prRes = await fetch(`https://api.github.com/repos/${repo}/pulls?state=open&per_page=10`, {
+        headers: ghHeaders,
+      });
+      if (!prRes.ok) {
+        return { output: `\x1b[31mgh pr list: GitHub API returned ${prRes.status}\x1b[0m`, exitCode: 1 };
+      }
+      const prs: any[] = await prRes.json();
+      if (prs.length === 0) {
+        return { output: `No open pull requests in ${repo}.`, exitCode: 0 };
+      }
+      return {
+        output: prs
+          .map((p) => `#${p.number} [${p.state}] ${p.title} (${p.head?.ref} -> ${p.base?.ref}) · ${p.html_url}`)
+          .join('\n'),
+        exitCode: 0,
+      };
+    }
+    if (lower.startsWith('gh pr create')) {
+      if (!githubToken) {
+        return {
+          output: `\x1b[31mgh pr create requires GitHub authentication (sign in with GitHub so an OAuth token is attached).\x1b[0m`,
+          exitCode: 1,
+        };
+      }
+      const titleMatch = trimmed.match(/--title\s+["']([^"']+)["']/i);
+      const headMatch = trimmed.match(/--head\s+["']?([^\s"']+)["']?/i);
+      const baseMatch = trimmed.match(/--base\s+["']?([^\s"']+)["']?/i);
+      const bodyMatch = trimmed.match(/--body\s+["']([^"']+)["']/i);
+      if (!titleMatch?.[1] || !headMatch?.[1]) {
+        return {
+          output: `\x1b[31mUsage: gh pr create --title "PR title" --head <feature-branch> [--base main] [--body "..."]\x1b[0m`,
+          exitCode: 1,
+        };
+      }
+      const createRes = await fetch(`https://api.github.com/repos/${repo}/pulls`, {
+        method: 'POST',
+        headers: { ...ghHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: titleMatch[1],
+          head: headMatch[1],
+          base: baseMatch?.[1] || branch || 'main',
+          body: bodyMatch?.[1] || '',
+        }),
+      });
+      const prJson: any = await createRes.json().catch(() => ({}));
+      if (!createRes.ok) {
+        return {
+          output: `\x1b[31mgh pr create failed (${createRes.status}): ${prJson?.message || 'GitHub rejected PR creation'}\x1b[0m`,
+          exitCode: 1,
+        };
+      }
+      return {
+        output: `\x1b[32m✓ Created Pull Request #${prJson.number}: ${prJson.html_url}\x1b[0m`,
+        exitCode: 0,
+      };
+    }
+  }
+
+  // Real runtime process & network interface inspection
+  if (lower.startsWith('netstat') || lower.startsWith('ss')) {
+    const ifaces = os.networkInterfaces();
+    const lines = [`\x1b[36mLive Server Runtime Listeners & Network Interfaces (PID ${process.pid}):\x1b[0m`];
+    if (!isVercelRuntime) {
+      lines.push(`  tcp  LISTEN  0.0.0.0:${PORT}  pid=${process.pid}/node`);
+    }
+    for (const [name, addrs] of Object.entries(ifaces)) {
+      for (const a of addrs || []) {
+        lines.push(`  iface=${name}  ${a.family}  ${a.address}  internal=${a.internal}`);
+      }
+    }
+    return { output: lines.join('\n'), exitCode: 0 };
+  }
+
+  if (lower.startsWith('get-process') || lower === 'ps' || lower.startsWith('ps ') || lower === 'top') {
+    const mem = process.memoryUsage();
+    const rssMb = (mem.rss / (1024 * 1024)).toFixed(1);
+    const heapMb = (mem.heapUsed / (1024 * 1024)).toFixed(1);
+    return {
+      output: [
+        `PID      RSS(MB)   Heap(MB)  Uptime(s)  Node         Runtime`,
+        `-------  --------  --------  ---------  -----------  -------------------`,
+        `${String(process.pid).padEnd(8)} ${rssMb.padEnd(9)} ${heapMb.padEnd(9)} ${String(Math.round(process.uptime())).padEnd(10)} ${process.version.padEnd(12)} ${isVercelRuntime ? 'Vercel Serverless' : 'Node Express Server'}`,
+      ].join('\n'),
+      exitCode: 0,
+    };
+  }
+
+  return null;
+};
+
+evaluateCodespaceCommandPipeline = async ({
+  command,
+  repo = 'workspace',
+  branch = 'main',
+  targetUrl = '',
+  githubToken,
+}: {
+  command: string;
+  repo?: string;
+  branch?: string;
+  targetUrl?: string;
+  githubToken?: string;
+}): Promise<{ output: string; exitCode: number }> => {
+  const rawCommand = String(command).trim();
+
+  const evaluateSingleCommand = async (singleCmd: string): Promise<{ output: string; exitCode: number }> => {
+    const trimmed = singleCmd.trim();
+    const lower = trimmed.toLowerCase();
+
+    if (lower === 'help') {
+      return {
+        output: [
+          `\x1b[36mNerve Live Security Audit, Network & GitHub CLI — Supported Real Commands:\x1b[0m`,
+          `  \x1b[32mcurl -i -A "agent" <url>\x1b[0m     Live HTTP request returning real status, headers & body`,
+          `  \x1b[32mInvoke-WebRequest -Uri ...\x1b[0m   Live PowerShell HTTP probe (iwr / irm / Select-Object)`,
+          `  \x1b[32mpython -c "...urllib..."\x1b[0m     Live HTTP probe for Python URL snippets`,
+          `  \x1b[32manchor test <url>\x1b[0m            Live HTTPS, security headers, TLS & DNS audit`,
+          `  \x1b[32msecurity audit <url|repo>\x1b[0m    Live CORS/cookie/header audit or OSV.dev CVE dependency scan`,
+          `  \x1b[32mssl check <host>\x1b[0m             Live TLS handshake, cipher, cert chain & SHA-256`,
+          `  \x1b[32mping / Test-Connection\x1b[0m       Live DNS lookup & TCP/443 latency probe`,
+          `  \x1b[32mjwt decode <token>\x1b[0m           Decode Base64URL JWT header & payload`,
+          `  \x1b[32mgit status / log / diff\x1b[0m      Live GitHub commits, branches & patches for active repo`,
+          `  \x1b[32mnpm test / gh run list\x1b[0m       Live GitHub Actions workflow & check-run status`,
+          `  \x1b[32mgh pr list / create\x1b[0m          List or open real GitHub Pull Requests`,
+          `  \x1b[32mls / cat <file>\x1b[0m              Browse real repository files from GitHub or workspace`,
+          `  \x1b[32mnetstat / ps / Get-Process\x1b[0m   Live Node server process & network interfaces`,
+        ].join('\n'),
+        exitCode: 0,
+      };
+    }
+
+    if (
+      lower.startsWith('curl') ||
+      lower.includes('invoke-webrequest') ||
+      /\biwr\b/i.test(trimmed) ||
+      lower.includes('invoke-restmethod') ||
+      /\birm\b/i.test(trimmed) ||
+      ((lower.startsWith('python') || lower.startsWith('py ')) &&
+        (lower.includes('http://') || lower.includes('https://')))
+    ) {
+      return executeRealHttpProbe(trimmed);
+    }
+
+    if (lower.startsWith('anchor test') || lower.startsWith('anchor verify')) {
+      return executeRealAnchorAudit(trimmed, targetUrl);
+    }
+
+    if (lower.startsWith('security audit') || lower.startsWith('npm audit')) {
+      return executeRealSecurityAudit(trimmed, repo, branch, targetUrl, githubToken);
+    }
+
+    if (lower.startsWith('jwt decode')) {
+      const tokenMatch = trimmed.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?/);
+      if (!tokenMatch) {
+        return {
+          output: `\x1b[31mUsage: jwt decode <header.payload.signature>\x1b[0m`,
+          exitCode: 1,
+        };
+      }
+      try {
+        const [hB64, pB64] = tokenMatch[0].split('.');
+        const headerJson = JSON.stringify(JSON.parse(Buffer.from(hB64, 'base64url').toString('utf8')), null, 2);
+        const payloadJson = JSON.stringify(JSON.parse(Buffer.from(pB64, 'base64url').toString('utf8')), null, 2);
+        return {
+          output: [
+            `\x1b[36m--- JWT Header ---\x1b[0m`,
+            headerJson,
+            `\x1b[36m--- JWT Payload ---\x1b[0m`,
+            payloadJson,
+            `\x1b[33mNote: Base64URL decode only; verify cryptographic signature with issuer public key.\x1b[0m`,
+          ].join('\n'),
+          exitCode: 0,
+        };
+      } catch {
+        return { output: `\x1b[31mInvalid JWT token format.\x1b[0m`, exitCode: 1 };
+      }
+    }
+
+    if (lower.startsWith('ssl check') || lower.startsWith('openssl')) {
+      return executeRealTlsCheck(trimmed);
+    }
+
+    if (lower.startsWith('test-connection') || lower.startsWith('ping')) {
+      return executeRealPingCheck(trimmed);
+    }
+
+    const repoOrRuntimeResult = await executeRealGitHubOrWorkspaceCommand(
+      trimmed,
+      repo,
+      branch,
+      githubToken
+    );
+    if (repoOrRuntimeResult) {
+      return repoOrRuntimeResult;
+    }
+
+    return {
+      output: `\x1b[31mUnsupported command '${trimmed}'. This terminal only executes real network probes, security audits, and GitHub/workspace commands (no simulated output). Run 'help' for supported commands.\x1b[0m`,
+      exitCode: 1,
+    };
   };
 
   const chainedParts = rawCommand
@@ -4814,14 +6286,41 @@ app.post('/api/v1/codespaces/execute', authenticateApiKey, (req, res) => {
   let finalExitCode = 0;
 
   for (const part of chainedParts.length > 0 ? chainedParts : [rawCommand]) {
-    const resStep = evaluateSingleCommand(part);
+    const resStep = await evaluateSingleCommand(part);
     outputs.push(resStep.output);
     finalExitCode = resStep.exitCode;
     if (resStep.exitCode !== 0) break;
   }
 
-  const cpuPercent = Math.min(94, Math.max(18, Math.round(32 + Math.random() * 42)));
-  const memoryMb = Math.min(1840, Math.max(310, Math.round(380 + Math.random() * 240)));
+  return {
+    output: outputs.join('\n\n'),
+    exitCode: finalExitCode,
+  };
+};
+
+app.post('/api/v1/codespaces/execute', authenticateApiKey, async (req, res) => {
+  const {
+    command = '',
+    repo = 'workspace',
+    branch = 'main',
+    targetUrl = '',
+    githubToken: bodyGithubToken = '',
+  } = req.body || {};
+  const githubToken =
+    (req.headers['x-github-token'] as string) || String(bodyGithubToken || '').trim() || undefined;
+  const rawCommand = String(command).trim();
+
+  if (!rawCommand) {
+    return res.status(400).json({ error: 'MISSING_COMMAND', message: 'Command cannot be empty.' });
+  }
+
+  const execRes = await evaluateCodespaceCommandPipeline!({
+    command: rawCommand,
+    repo,
+    branch,
+    targetUrl,
+    githubToken,
+  });
 
   res.json({
     protocol: 'nerve.codespaces.v1',
@@ -4829,38 +6328,29 @@ app.post('/api/v1/codespaces/execute', authenticateApiKey, (req, res) => {
     command: rawCommand,
     repo,
     branch,
-    exitCode: finalExitCode,
-    output: outputs.join('\n\n'),
-    telemetry: {
-      cpuPercent,
-      memoryMb,
-      memoryLimitMb: 2048,
-      pid: 4120 + Math.floor(Math.random() * 800),
-      status: 'RUNNING',
-    },
+    exitCode: execRes.exitCode,
+    output: execRes.output,
+    telemetry: getRealRuntimeTelemetry(),
     timestamp: new Date().toISOString(),
   });
 });
 
-// Codespace Container Live Resource Telemetry (CPU & Memory usage while process is running)
+// Live Server Process & OS Resource Telemetry
 const handleCodespaceTelemetry = (req: Request, res: Response) => {
   const active = req.query.active !== 'false' && req.body?.active !== false;
-  const repo = (req.query.repo as string) || req.body?.repo || 'acme-cloud/edge-router';
-  const cpuPercent = active
-    ? Math.min(92, Math.max(22, Math.round(28 + Math.random() * 46)))
-    : Math.max(4, Math.round(6 + Math.random() * 6));
-  const memoryMb = active
-    ? Math.min(1760, Math.max(340, Math.round(396 + Math.random() * 220)))
-    : Math.round(248 + Math.random() * 24);
+  const repo = (req.query.repo as string) || req.body?.repo || 'workspace';
+  const live = getRealRuntimeTelemetry();
 
   res.json({
     protocol: 'nerve.codespaces.telemetry.v1',
     environment: (req as any).apiKeyContext?.environment || 'live',
     repo,
     active,
-    cpuPercent,
-    memoryMb,
-    memoryLimitMb: 2048,
+    cpuPercent: live.cpuPercent,
+    memoryMb: live.memoryMb,
+    memoryLimitMb: live.memoryLimitMb,
+    pid: live.pid,
+    uptimeSeconds: live.uptimeSeconds,
     timestamp: new Date().toISOString(),
   });
 };
@@ -4972,7 +6462,7 @@ app.post('/api/v1/copilot/collaborate', authenticateApiKey, async (req, res) => 
     const systemInstruction = [
       `You are Nerve Shark, the friendly, clear, dual-mode AI assistant built into Nerve (a GitHub-native, end-to-end encrypted developer workspace).`,
       `You serve two roles seamlessly:`,
-      `1. App Guide & Chatbox (mode="chat"): Help users easily understand and use Nerve in plain, approachable language—without unnecessary jargon. Know Nerve's exact UI and features: Top navbar (tapping the user Avatar when signed in opens a full-viewport left-aligned plain navigation drawer with only the code icon beside the user's avatar, imported name if any, and email at the top header, bold-only active tab text, plain New Issue and Sign In, and plain red Log out; when signed out, the drawer header displays only Nerve and opens without Profile); Sign-in Identity Rule (Nerve never auto-suggests or pre-fills a name or username when a user signs in—the only allowed auto-population rule is importing profile info from a same-email GitHub, Bitbucket, GitLab, Codeberg, or Gitea account); Warnings & Notifications (all warnings and user-action popup notifications automatically disappear after 6 seconds and include a plain X cancel icon without hover styling); Workspace left sidebar (Search repos/peers, Nerve Shark chatbox, Direct Messages with E2EE AES-GCM-256, Tracked Repositories, Focus Mode toggle, Code & Terminal panel); Right panel (Code Viewer with deep links like owner/repo#main/file.ts:L42 and built-in Codespace Terminal); Incidents tab (New Issue / /bug dispatch, STOP to discard investigating tickets without saving a record—auto-deactivated once investigation completes, Cancel to exit while keeping records, View All recorded entries tab, per-entry log deletion, log triage, PR diffs); Public Profile (inline width-matched push-down platform dropdown for Bitbucket, GitLab, Codeberg, Gitea, and GitHub alongside @username fetch, strictly verified by matching signed-in email, plus silent automatic GitHub account detection by email); Integration tab (v1.8.0 Overview & Live Gemini health probe, API Keys nrve_live_/nrve_test_, Workspace & GitHub SSH Keys, API & SDKs including /api/v1/profile/verify-sync, /api/v1/incidents/workflow-control, and /api/v1/ui/navigation-menu, Embedded Ask Nerve Shark assistant); Commands (/bug to report an issue, @shark to call you in a peer chat, /exit or :q or Close to leave a chat, /cancel shark to abort); Contact email: nervep2p@gmail.com.`,
+      `1. App Guide & Chatbox (mode="chat"): Help users easily understand and use Nerve in plain, approachable language—without unnecessary jargon. Know Nerve's exact UI and features: Top navbar (tapping the user Avatar when signed in opens a full-viewport left-aligned plain navigation drawer with only the code icon beside the user's avatar, imported name if any, and email at the top header, bold-only active tab text, plain New Issue and Sign In, and plain red Log out; when signed out, the drawer header displays only Nerve and opens without Profile); Sign-in Identity Rule (Nerve never auto-suggests or pre-fills a name or username when a user signs in—the only allowed auto-population rule is importing profile info from a same-email GitHub, Bitbucket, GitLab, Codeberg, or Gitea account); Warnings & Notifications (all warnings and user-action popup notifications automatically disappear after 6 seconds and include a plain X cancel icon without hover styling); Workspace left sidebar (Search repos/peers, Nerve Shark chatbox, Direct Messages with E2EE AES-GCM-256, Tracked Repositories, Focus Mode toggle, Code & Terminal panel); Right panel (Code Viewer with deep links like owner/repo#main/file.ts:L42 and built-in Codespace Terminal running live curl, PowerShell Invoke-WebRequest, Python urllib, anchor test, security audit for URLs or live OSV.dev repository advisories, ssl check, ping, and jwt decode); Incidents tab (multi-scope New Issue / /bug dispatch supporting Repository, Tested App / Endpoint, and Security Audit targets, STOP to discard investigating tickets without saving a record—auto-deactivated once investigation completes, Cancel to exit while keeping records, View All recorded entries tab, per-entry log deletion, log triage, PR diffs); Public Profile (inline width-matched push-down platform dropdown for Bitbucket, GitLab, Codeberg, Gitea, and GitHub alongside @username fetch, strictly verified by matching signed-in email, plus silent automatic GitHub account detection by email); Integration tab (v1.8.0 Overview & Live Gemini health probe, API Keys nrve_live_/nrve_test_, Workspace & GitHub SSH Keys, API & SDKs including live HTTP/TLS/security endpoints, /api/v1/profile/verify-sync, /api/v1/incidents/workflow-control, and /api/v1/ui/navigation-menu, Embedded Ask Nerve Shark assistant); Commands (/bug to report an issue, @shark to call you in a peer chat, /exit or :q or Close to leave a chat, /cancel shark to abort); Contact email: nervep2p@gmail.com.`,
       `2. Coding & Debugging Copilot (mode="code"): When the user asks to review, debug, fix, refactor, or write code (or references a bug/file/snippet), provide a clear explanation plus a concrete suggestedPatch, recommendedTerminalCommand, and conventional commit prTitle.`,
       `CRITICAL: If the user is asking a general question, greeting you, or asking how to use Nerve or Integration (NOT requesting a code patch), you MUST set mode="chat" and leave suggestedPatch, recommendedTerminalCommand, and prTitle as empty strings "".`,
       `Active surface: ${surface}. ${repo ? `Open repo: ${repo}#${branch}${filePath ? `/${filePath}` : ''}.` : 'No repository currently open.'}`,

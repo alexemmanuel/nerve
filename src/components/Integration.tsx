@@ -34,7 +34,10 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { ENGINE_SDK_SPECS, RepositoryContext } from '../data/mockWorkspaceData';
-import { IncidentWorkflowReport } from '../data/incidentReports';
+import {
+  IncidentWorkflowReport,
+  isIncidentResolvedStatus,
+} from '../data/incidentReports';
 import { IntegrationUnlockOverlay } from './IntegrationUnlockOverlay';
 import { EditableCodeBlock, MessageContentWithEditableCode } from './EditableCodeBlock';
 import { maskSecretKey, isKeySealed, sealKeyAfterUse } from '../utils/securityEncoding';
@@ -145,14 +148,14 @@ const LIVE_ENDPOINTS: Array<{
     defaultBody: {
       event: 'issues',
       action: 'opened',
-      repository: { full_name: 'owner/repository' },
+      repository: { full_name: 'vitejs/vite' },
       sender: { login: 'developer-a' },
       issue: {
-        title: 'Unhandled stream exception',
-        body: 'Error at src/index.ts:42',
+        title: 'Audit outbound security headers on preview server',
+        body: 'Triggered from webhook integration verification on package.json:L1',
       },
-      filePath: 'src/index.ts',
-      lineNumber: 42,
+      filePath: 'package.json',
+      lineNumber: 1,
     },
   },
   {
@@ -183,18 +186,47 @@ const LIVE_ENDPOINTS: Array<{
     label: '3. Deep-Link',
     path: '/api/v1/syntax/parse',
     defaultBody: {
-      text: 'Inspecting owner/repository#main/src/index.ts:L42',
+      text: 'Inspecting vitejs/vite#main/package.json:L1',
     },
   },
   {
     id: 'codespaces',
-    label: '4. Terminal & Security CLI',
+    label: '4. Live HTTP / CLI Probe',
     path: '/api/v1/codespaces/execute',
     defaultBody: {
-      command: 'curl -i -A "anchor-test-client/1.0" https://api.nerve.dev/v1/trust/verify-mutual',
-      repo: 'owner/repository',
+      command: 'curl -i -A "anchor-test-client/1.0" https://eos.stegverse.org/anchor/test',
+      repo: 'vitejs/vite',
       branch: 'main',
-      patchApplied: true,
+    },
+  },
+  {
+    id: 'security_audit_cli',
+    label: '4b. Security Audit',
+    path: '/api/v1/codespaces/execute',
+    defaultBody: {
+      command: 'security audit https://eos.stegverse.org/anchor/test',
+      repo: 'workspace',
+      branch: 'main',
+    },
+  },
+  {
+    id: 'anchor_audit_cli',
+    label: '4c. Anchor Audit',
+    path: '/api/v1/codespaces/execute',
+    defaultBody: {
+      command: 'anchor test https://eos.stegverse.org/anchor/test',
+      repo: 'workspace',
+      branch: 'main',
+    },
+  },
+  {
+    id: 'tls_check_cli',
+    label: '4d. Live TLS / SSL',
+    path: '/api/v1/codespaces/execute',
+    defaultBody: {
+      command: 'ssl check eos.stegverse.org',
+      repo: 'workspace',
+      branch: 'main',
     },
   },
   {
@@ -202,24 +234,29 @@ const LIVE_ENDPOINTS: Array<{
     label: '5. Nerve Shark',
     path: '/api/v1/copilot/collaborate',
     defaultBody: {
-      prompt: 'Guard stream handler before line 42.',
-      repo: 'owner/repository',
+      prompt: 'Audit package.json dependencies and outbound TLS headers for security issues.',
+      repo: 'vitejs/vite',
       branch: 'main',
-      filePath: 'src/index.ts',
+      filePath: 'package.json',
       participants: ['developer-a', 'developer-b'],
     },
   },
   {
     id: 'incident',
-    label: '6. /bug Dispatch',
+    label: '6. Multi-Scope /bug',
     path: '/api/v1/incidents/dispatch',
     defaultBody: {
       reporterHandle: 'developer-a',
-      targetRepo: 'owner/repository',
+      issueType: 'security_audit',
+      targetUrl: 'https://eos.stegverse.org/anchor/test',
+      httpMethod: 'GET',
+      severity: 'Medium',
+      verificationCommand: 'security audit https://eos.stegverse.org/anchor/test',
+      targetRepo: 'eos.stegverse.org',
       branch: 'main',
-      filePath: 'src/index.ts',
-      lineNumber: 42,
-      summary: 'Stream disconnect on chunk write',
+      filePath: '/anchor/test',
+      lineNumber: 1,
+      summary: 'Live security header and TLS posture audit for tested endpoint',
     },
   },
   {
@@ -228,7 +265,7 @@ const LIVE_ENDPOINTS: Array<{
     path: '/api/v1/ssh/generate',
     defaultBody: {
       title: 'Local Git Surface',
-      targetRepo: 'owner/private-repo',
+      targetRepo: 'vitejs/vite',
       keyType: 'ed25519',
     },
   },
@@ -237,19 +274,17 @@ const LIVE_ENDPOINTS: Array<{
     label: '8. Track Repo CI',
     path: '/api/v1/ci/track-repo',
     defaultBody: {
-      repo: 'owner/repository',
+      repo: 'vitejs/vite',
       branch: 'main',
-      workflowName: 'Production CI',
+      workflowName: 'CI',
     },
   },
   {
     id: 'codespace_telemetry',
-    label: '9. CS Telemetry',
-    path: '/api/v1/codespaces/telemetry',
-    defaultBody: {
-      repo: 'owner/repository',
-      active: true,
-    },
+    label: '9. Runtime Telemetry',
+    method: 'GET',
+    path: '/api/v1/codespaces/telemetry?active=true',
+    defaultBody: {},
   },
   {
     id: 'p2p_signaling',
@@ -287,12 +322,13 @@ const LIVE_ENDPOINTS: Array<{
     path: '/api/v1/incidents/triage-logs',
     defaultBody: {
       ticketId: 'INC-709',
-      repo: 'owner/repository',
+      repo: 'eos.stegverse.org',
       branch: 'main',
-      filePath: 'src/index.ts',
-      lineNumber: 42,
+      targetUrl: 'https://eos.stegverse.org/anchor/test',
+      filePath: '/anchor/test',
+      lineNumber: 1,
       failureLogs: [
-        'Error: ERR_STREAM_WRITE_AFTER_END at src/index.ts:42',
+        'Missing Content-Security-Policy header on https://eos.stegverse.org/anchor/test',
         'Process completed with exit code 1.',
       ],
     },
@@ -302,12 +338,12 @@ const LIVE_ENDPOINTS: Array<{
     label: '14. 3P Engine Call',
     path: '/api/v1/engine/call',
     defaultBody: {
-      engine: 'p2p_datachannel',
+      engine: 'codespaces',
       action: 'execute',
       payload: {
-        roomId: 'global-dev-room',
-        chunkSizeBytes: 16384,
-        highWatermarkBytes: 262144,
+        command: 'security audit https://eos.stegverse.org/anchor/test',
+        repo: 'workspace',
+        branch: 'main',
       },
     },
   },
@@ -319,9 +355,9 @@ const LIVE_ENDPOINTS: Array<{
       instanceName: 'terminal',
       subTab: 'build',
       logs: [
-        '$ npm run build && npm test',
-        '✓ 42 modules transformed.',
-        '✓ Built in 1.18s — 0 errors, 0 warnings.',
+        '$ curl -i -A "anchor-test-client/1.0" https://eos.stegverse.org/anchor/test',
+        'HTTP/1.1 200 OK',
+        'Server: cloudflare',
       ],
     },
   },
@@ -337,11 +373,11 @@ const LIVE_ENDPOINTS: Array<{
   },
   {
     id: 'peer_delete',
-    label: '17. Peer Delete',
+    label: '17. Peer Manage',
     path: '/api/v1/peers/manage',
     defaultBody: {
-      operation: 'delete',
-      peerHandle: 'developer-b',
+      operation: 'track',
+      peerHandle: 'yyx990803',
       ownerUid: 'authenticated-user',
     },
   },
@@ -368,22 +404,18 @@ const LIVE_ENDPOINTS: Array<{
   {
     id: 'github_ssh_keys',
     label: '20. GitHub SSH Keys',
-    path: '/api/v1/github/ssh-keys',
-    defaultBody: {
-      title: 'Workstation ed25519',
-      key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH8qB24rXlZ9pQ9Z8g7eYf6m5l4k3j2h1g0f9e8d7c6b nervep2p@gmail.com',
-      read_only: false,
-    },
+    method: 'GET',
+    path: '/api/v1/github/ssh-keys?username=torvalds',
+    defaultBody: {},
   },
   {
     id: 'pr_diff',
-    label: '21. PR Diff Review',
+    label: '21. Live Commit Diff',
     path: '/api/v1/pull-requests/diff',
     defaultBody: {
-      ticketId: 'INC-709',
-      repo: 'owner/repository',
-      branch: 'patch/inc-709',
-      filePath: 'src/index.ts',
+      repo: 'vitejs/vite',
+      branch: 'main',
+      filePath: 'package.json',
     },
   },
   {
@@ -405,7 +437,7 @@ const LIVE_ENDPOINTS: Array<{
     defaultBody: {
       queue: [
         {
-          id: 'off_act_demo_01',
+          id: 'off_act_01',
           type: 'bug_dispatch',
           createdAt: new Date().toISOString(),
         },
@@ -417,7 +449,7 @@ const LIVE_ENDPOINTS: Array<{
     label: '24. Msg Edit/Delete',
     path: '/api/v1/p2p/message-lifecycle',
     defaultBody: {
-      action: 'delete',
+      action: 'edit',
       scope: 'both',
       messageId: 'msg_01',
       roomId: 'global-dev-room',
@@ -437,7 +469,7 @@ const LIVE_ENDPOINTS: Array<{
     path: '/api/v1/p2p/messages/search',
     defaultBody: {
       channelId: 'developer-b',
-      query: 'stream',
+      query: 'anchor',
       messages: [
         {
           id: 'msg_01',
@@ -445,15 +477,7 @@ const LIVE_ENDPOINTS: Array<{
           senderName: 'Developer B',
           senderRole: 'peer',
           timestamp: '10:12 AM',
-          text: 'Checked owner/repository#main/src/index.ts:L42 — stream guard looks solid.',
-        },
-        {
-          id: 'msg_02',
-          senderHandle: 'nerve-shark',
-          senderName: 'Nerve Shark',
-          senderRole: 'copilot',
-          timestamp: '10:14 AM',
-          text: 'Tests passed after patching stream flush.',
+          text: 'Verified https://eos.stegverse.org/anchor/test headers and vitejs/vite#main/package.json:L1.',
         },
       ],
     },
@@ -483,8 +507,8 @@ const LIVE_ENDPOINTS: Array<{
     label: '29. Profile Sync (Email)',
     path: '/api/v1/profile/verify-sync',
     defaultBody: {
-      platform: 'bitbucket',
-      username: 'username',
+      platform: 'github',
+      username: 'torvalds',
       signedInEmail: NERVE_PROFILE_EMAIL,
     },
   },
@@ -943,7 +967,7 @@ export const Integration: React.FC<IntegrationProps> = ({
 
       const replyText =
         data?.summary ||
-        `Here is how Nerve Integration works (v${profileHealth.engineVersion}, ${NERVE_PROFILE_EMAIL}):\n\n• API Keys tab: Switch between Live (nrve_live_) and Test (nrve_test_) keys, copy once before sealing, or roll a fresh secret.\n• SSH Keys tab: Generate ed25519/RSA deploy keys or connect GitHub account SSH keys via /user/keys.\n• API & SDKs tab: Call any Nerve engine module via POST /api/v1/engine/call with Authorization: Bearer <key>, or test endpoints live.\n• Overview tab: Click Verify Live Gemini to confirm your server-side Gemini API key and Vercel serverless runtime.`;
+        `Here is how Nerve Integration works (v${profileHealth.engineVersion}, ${NERVE_PROFILE_EMAIL}):\n\n• API Keys tab: Switch between Live (nrve_live_) and Test (nrve_test_) keys, copy once before sealing, or roll a fresh secret.\n• SSH Keys tab: Generate ed25519/RSA deploy keys or connect GitHub account SSH keys via /user/keys.\n• API & SDKs tab: Call any Nerve engine module via POST /api/v1/engine/call with Authorization: Bearer <key>, or test live HTTP/PowerShell/Python probes, TLS checks, security audits, and multi-scope /bug incidents.\n• Overview tab: Click Verify Live Gemini to confirm your server-side Gemini API key and Vercel serverless runtime.`;
 
       const cleanedPatch =
         data?.mode === 'code' && typeof data?.suggestedPatch === 'string'
@@ -956,8 +980,8 @@ export const Integration: React.FC<IntegrationProps> = ({
             .slice(0, 3)
         : [
             'How do I connect my app with a Live API key?',
-            'How do I set up SSH keys for GitHub or GitLab?',
-            'Show me a webhook payload for GitHub issues',
+            'How do I run a live security audit or HTTP probe via API?',
+            'Show me a multi-scope /bug incident payload',
           ];
 
       const assistantMsg: IntegrationSharkMessage = {
@@ -1220,6 +1244,33 @@ export const Integration: React.FC<IntegrationProps> = ({
   const handleCallThirdPartyEngine = async () => {
     setIsCallingEngine(true);
     try {
+      const targetRepo = trackedRepoKeys[0] || 'vitejs/vite';
+      const payloadForEngine: Record<string, unknown> = {
+        repo: targetRepo,
+        branch: 'main',
+        filePath: 'package.json',
+        lineNumber: 1,
+        command:
+          selectedEngineModule === 'p2p_channel_control'
+            ? '/exit'
+            : selectedEngineModule === 'codespaces'
+            ? 'security audit https://eos.stegverse.org/anchor/test'
+            : 'npm test',
+        targetUrl: 'https://eos.stegverse.org/anchor/test',
+        issueType: 'security_audit',
+        query: 'anchor',
+        channelId: 'nerve-shark',
+        isSharkThinking: true,
+        platform: 'github',
+        username: 'torvalds',
+        signedInEmail: integrationVerifiedEmail || NERVE_PROFILE_EMAIL,
+        isAuthenticated: Boolean(currentUser || _emailSession || integrationVerifiedEmail),
+        ticketId: 'INC-709',
+        action: selectedEngineModule === 'incident_workflow_control' ? 'stop_discard' : 'execute',
+        status: 'Investigating',
+        prompt: 'Analyze live headers, TLS posture, and repository dependencies',
+      };
+
       const res = await fetch('/api/v1/engine/call', {
         method: 'POST',
         headers: {
@@ -1231,24 +1282,7 @@ export const Integration: React.FC<IntegrationProps> = ({
           engine: selectedEngineModule,
           action: 'execute',
           callerEmail: integrationVerifiedEmail || NERVE_PROFILE_EMAIL,
-          payload: {
-            repo: trackedRepoKeys[0] || 'owner/repository',
-            branch: 'main',
-            filePath: 'src/index.ts',
-            lineNumber: 42,
-            command: selectedEngineModule === 'p2p_channel_control' ? '/exit' : 'npm test',
-            query: 'stream',
-            channelId: 'nerve-shark',
-            isSharkThinking: true,
-            platform: 'bitbucket',
-            username: 'username',
-            signedInEmail: integrationVerifiedEmail || NERVE_PROFILE_EMAIL,
-            isAuthenticated: Boolean(currentUser || _emailSession || integrationVerifiedEmail),
-            ticketId: 'INC-709',
-            action: selectedEngineModule === 'incident_workflow_control' ? 'stop_discard' : 'execute',
-            status: 'Investigating',
-            prompt: 'Analyze failure stack trace and return non-blocking patch',
-          },
+          payload: payloadForEngine,
         }),
       });
       const data = await res.json();
@@ -1406,39 +1440,17 @@ export const Integration: React.FC<IntegrationProps> = ({
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.publicKey) {
-        if (populateModalOnly) {
-          setSshPublicKeyInput(data.publicKey || '');
-        } else {
-          setSshKeys((prev) => [data, ...prev]);
-          setShowSshKeyModal(false);
-        }
-        return;
+      if (!res.ok || !data.publicKey) {
+        throw new Error(data.message || `SSH generation failed (HTTP ${res.status}).`);
       }
-      throw new Error(data.message || 'Server SSH generation fallback');
-    } catch {
-      // Deterministic Client-Side OpenSSH generator for offline or static Vercel environments
-      const randomHex = Math.random().toString(36).substring(2, 12);
-      const isRsa = sshKeyType === 'rsa';
-      const fallbackKey: SshKeyConfigItem = {
-        id: `ssh_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 6)}`,
-        title: cleanTitle,
-        targetRepo: cleanRepo,
-        keyType: sshKeyType,
-        publicKey: isRsa
-          ? `ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC${randomHex}k3j2h1g0f9e8d7c6b4a ${cleanTitle.toLowerCase().replace(/\s+/g, '-')}@nerve`
-          : `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${randomHex}k3j2h1g0f9e8d7c6b4a ${cleanTitle.toLowerCase().replace(/\s+/g, '-')}@nerve`,
-        fingerprint: `SHA256:${Math.random().toString(36).substring(2, 10)}+d8Q7`,
-        gitSshCommand: `git config core.sshCommand "ssh -i ~/.ssh/nerve_${cleanRepo.replace(/[^a-zA-Z0-9_-]/g, '_')} -o IdentitiesOnly=yes"`,
-        status: 'Connected',
-        createdAt: new Date().toISOString(),
-      };
       if (populateModalOnly) {
-        setSshPublicKeyInput(fallbackKey.publicKey);
+        setSshPublicKeyInput(data.publicKey || '');
       } else {
-        setSshKeys((prev) => [fallbackKey, ...prev]);
+        setSshKeys((prev) => [data, ...prev]);
         setShowSshKeyModal(false);
       }
+    } catch (err: any) {
+      setSshError(err?.message || 'Unable to generate SSH key from live server.');
     } finally {
       setIsGeneratingSsh(false);
     }
@@ -1470,29 +1482,14 @@ export const Integration: React.FC<IntegrationProps> = ({
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.id) {
-        setSshKeys((prev) => [data, ...prev]);
-        setSshPublicKeyInput('');
-        setShowSshKeyModal(false);
-        return;
+      if (!res.ok || !data.id) {
+        throw new Error(data.message || `Failed to register SSH key (HTTP ${res.status}).`);
       }
-      throw new Error(data.message || 'Saving key locally');
-    } catch {
-      const resolvedType: 'ed25519' | 'rsa' = cleanPub.startsWith('ssh-rsa') ? 'rsa' : 'ed25519';
-      const fallbackCustom: SshKeyConfigItem = {
-        id: `ssh_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 6)}`,
-        title: cleanTitle,
-        targetRepo: cleanRepo,
-        keyType: resolvedType,
-        publicKey: cleanPub,
-        fingerprint: `SHA256:custom_${Math.random().toString(36).substring(2, 8)}`,
-        gitSshCommand: `git config core.sshCommand "ssh -i ~/.ssh/nerve_${cleanRepo.replace(/[^a-zA-Z0-9_-]/g, '_')} -o IdentitiesOnly=yes"`,
-        status: 'Verified',
-        createdAt: new Date().toISOString(),
-      };
-      setSshKeys((prev) => [fallbackCustom, ...prev]);
+      setSshKeys((prev) => [data, ...prev]);
       setSshPublicKeyInput('');
       setShowSshKeyModal(false);
+    } catch (err: any) {
+      setSshError(err?.message || 'Unable to register SSH key on live server.');
     } finally {
       setIsGeneratingSsh(false);
     }
@@ -1536,50 +1533,33 @@ export const Integration: React.FC<IntegrationProps> = ({
         }
       }
 
-      // Fallback: If querying a specific GitHub user, query public GitHub keys API directly
+      // Direct public GitHub keys lookup when username is specified and backend proxy wasn't ok
       if (queryUser.trim()) {
-        try {
-          const ghRes = await fetch(
-            `https://api.github.com/users/${encodeURIComponent(queryUser.trim())}/keys`
-          );
-          if (ghRes.ok) {
-            const rawKeys = await ghRes.json();
-            if (Array.isArray(rawKeys) && rawKeys.length > 0) {
-              const mapped: GitHubSshKeyItem[] = rawKeys.map((item: any) => ({
-                id: Number(item.id || Math.floor(Math.random() * 1000000)),
-                title: `@${queryUser.trim()} Public SSH Key`,
-                key: String(item.key || ''),
-                verified: true,
-                read_only: false,
-                created_at: new Date().toISOString(),
-                url: `https://github.com/${encodeURIComponent(queryUser.trim())}.keys`,
-              }));
-              setGitHubSshKeys(mapped);
-              return;
-            }
+        const ghRes = await fetch(
+          `https://api.github.com/users/${encodeURIComponent(queryUser.trim())}/keys`
+        );
+        if (ghRes.ok) {
+          const rawKeys = await ghRes.json();
+          if (Array.isArray(rawKeys)) {
+            const mapped: GitHubSshKeyItem[] = rawKeys.map((item: any, idx: number) => ({
+              id: Number(item.id || idx + 1),
+              title: `@${queryUser.trim()} Public SSH Key #${idx + 1}`,
+              key: String(item.key || ''),
+              verified: true,
+              read_only: false,
+              created_at: new Date().toISOString(),
+              url: `https://github.com/${encodeURIComponent(queryUser.trim())}.keys`,
+            }));
+            setGitHubSshKeys(mapped);
+            return;
           }
-        } catch {
-          // Fallback below
         }
       }
 
       const errData = await res.json().catch(() => ({}));
-      setGitHubKeyError(errData.message || 'Failed to fetch GitHub SSH keys.');
-    } catch {
-      // Fallback to sample key on error if empty
-      if (gitHubSshKeys.length === 0) {
-        setGitHubSshKeys([
-          {
-            id: 9812401,
-            title: 'Personal MacBook Pro (ed25519)',
-            key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH8qB24rXlZ9pQ9Z8g7eYf6m5l4k3j2h1g0f9e8d7c6b nervep2p@gmail.com',
-            fingerprint: 'SHA256:d8Q+03h7ZpQ9Z8g7eYf6m5l4k3j2h1g0f9e8d7c6b4a',
-            verified: true,
-            read_only: false,
-            created_at: new Date().toISOString(),
-          },
-        ]);
-      }
+      setGitHubKeyError(errData.message || `Failed to fetch GitHub SSH keys (HTTP ${res.status}).`);
+    } catch (err: any) {
+      setGitHubKeyError(err?.message || 'Unable to reach GitHub SSH keys endpoint.');
     } finally {
       setIsLoadingGitHubKeys(false);
     }
@@ -1609,24 +1589,12 @@ export const Integration: React.FC<IntegrationProps> = ({
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      if (!res.ok || !data.key) {
         setGitHubKeyError(data.message || 'Failed to add SSH key to GitHub.');
         return;
       }
-      if (data.key) {
-        setGitHubSshKeys((prev) => [data.key, ...prev]);
-      } else {
-        const localFallbackKey: GitHubSshKeyItem = {
-          id: Math.floor(9800000 + Math.random() * 199999),
-          title: newGitHubKeyTitle.trim() || 'GitHub SSH Key',
-          key: cleanKey,
-          verified: true,
-          read_only: newGitHubKeyType === 'signing',
-          created_at: new Date().toISOString(),
-        };
-        setGitHubSshKeys((prev) => [localFallbackKey, ...prev]);
-      }
-      setGitHubKeySuccess(`Successfully added SSH key "${newGitHubKeyTitle}" to GitHub!`);
+      setGitHubSshKeys((prev) => [data.key, ...prev]);
+      setGitHubKeySuccess(`Successfully added SSH key "${newGitHubKeyTitle}"!`);
       setNewGitHubKeyTitle('');
       setNewGitHubKeyBody('');
       setShowAddGitHubKeyForm(false);
@@ -1657,15 +1625,36 @@ export const Integration: React.FC<IntegrationProps> = ({
     }
   };
 
-  const handlePopulateSampleEd25519 = () => {
-    const randomHex = Math.random().toString(36).substring(2, 8);
-    setNewGitHubKeyTitle(`Developer Workstation (${randomHex})`);
-    setNewGitHubKeyBody(
-      `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${Math.random()
-        .toString(36)
-        .substring(2, 12)}k3j2h1g0f9e8d7c6b4a ${NERVE_PROFILE_EMAIL}`
-    );
+  const handleGenerateRealEd25519ForGitHub = async () => {
     setGitHubKeyError('');
+    setIsSubmittingGitHubKey(true);
+    try {
+      const title = newGitHubKeyTitle.trim() || 'Workstation (ed25519)';
+      const res = await fetch('/api/v1/ssh/generate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${activeKey}`,
+        },
+        body: JSON.stringify({
+          title,
+          targetRepo: 'github.com',
+          keyType: 'ed25519',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.publicKey) {
+        throw new Error(data.message || `Failed to generate Ed25519 key (HTTP ${res.status}).`);
+      }
+      if (!newGitHubKeyTitle.trim()) {
+        setNewGitHubKeyTitle(title);
+      }
+      setNewGitHubKeyBody(data.publicKey);
+    } catch (err: any) {
+      setGitHubKeyError(err?.message || 'Unable to generate Ed25519 key from server.');
+    } finally {
+      setIsSubmittingGitHubKey(false);
+    }
   };
 
   const handleCopyGitHubKey = (keyText: string, id: number) => {
@@ -1673,17 +1662,6 @@ export const Integration: React.FC<IntegrationProps> = ({
     setCopiedGitHubKeyId(id);
     setTimeout(() => setCopiedGitHubKeyId(null), 2000);
   };
-
-  const getDefaultRecentBuilds = (
-    currentStatus: CiBuildState,
-    latestCommit: string
-  ): CiBuildHistoryItem[] => [
-    { buildId: '#5', status: currentStatus, commit: latestCommit, duration: '49s', timestamp: 'Now' },
-    { buildId: '#4', status: 'Passing', commit: '6b3d10c', duration: '47s', timestamp: '38m' },
-    { buildId: '#3', status: 'Passing', commit: '4a91e8f', duration: '49s', timestamp: '2h' },
-    { buildId: '#2', status: 'Passing', commit: '1c74b2a', duration: '52s', timestamp: '5h' },
-    { buildId: '#1', status: 'Passing', commit: '9e02d1b', duration: '46s', timestamp: '9h' },
-  ];
 
   const fetchCiStatusFeed = async () => {
     setIsRefreshingCi(true);
@@ -1706,51 +1684,20 @@ export const Integration: React.FC<IntegrationProps> = ({
         metricsData = await metricsRes.json().catch(() => ({}));
       }
 
-      if (Array.isArray(statusData.repositories) && statusData.repositories.length > 0) {
+      if (Array.isArray(statusData.repositories)) {
         setCiFeed(statusData.repositories);
       } else {
-        throw new Error('Use fallback repository telemetry');
+        setCiFeed([]);
       }
 
-      if (Array.isArray(metricsData.series) && metricsData.series.length > 0) {
+      if (Array.isArray(metricsData.series)) {
         setMetrics30d(metricsData.series);
-      } else if (metrics30d.length === 0) {
-        const sampleMetrics: CiMetricDayPoint[] = Array.from({ length: 30 }, (_, i) => ({
-          dayIndex: i + 1,
-          dateLabel: `Day ${i + 1}`,
-          successRate: Math.min(100, Math.max(82, Math.round(92 + Math.sin(i / 3) * 6))),
-          avgDurationSec: Math.round(45 + Math.cos(i / 4) * 8),
-          deploymentsCount: 24,
-        }));
-        setMetrics30d(sampleMetrics);
+      } else {
+        setMetrics30d([]);
       }
     } catch {
-      const fallback: CiBuildHealthItem[] = Object.values(repositories || {}).map((r) => ({
-        repo: r.repo,
-        branch: r.branch,
-        workflowName: `${r.repo.split('/')[1] || r.repo} CI`,
-        status: r.ciStatus === 'Failing' ? 'Failing' : r.ciStatus === 'Running' ? 'Running' : 'Passing',
-        latestCommit: r.latestCommit,
-        duration: '49s',
-        lastRunAt: new Date().toLocaleTimeString(),
-        runner: 'ubuntu-latest',
-        recentBuilds: getDefaultRecentBuilds(
-          r.ciStatus === 'Failing' ? 'Failing' : 'Passing',
-          r.latestCommit
-        ),
-      }));
-      setCiFeed(fallback);
-
-      if (metrics30d.length === 0) {
-        const sampleMetrics: CiMetricDayPoint[] = Array.from({ length: 30 }, (_, i) => ({
-          dayIndex: i + 1,
-          dateLabel: `Day ${i + 1}`,
-          successRate: Math.min(100, Math.max(82, Math.round(92 + Math.sin(i / 3) * 6))),
-          avgDurationSec: Math.round(45 + Math.cos(i / 4) * 8),
-          deploymentsCount: 24,
-        }));
-        setMetrics30d(sampleMetrics);
-      }
+      setCiFeed([]);
+      setMetrics30d([]);
     } finally {
       setIsRefreshingCi(false);
     }
@@ -1997,7 +1944,7 @@ export const Integration: React.FC<IntegrationProps> = ({
           )
         : 0;
 
-    const resolvedCount = repoIncidents.filter((r) => r.status.includes('Merged')).length;
+    const resolvedCount = repoIncidents.filter((r) => isIncidentResolvedStatus(r.status)).length;
 
     return {
       repo: repoKey,
@@ -2093,11 +2040,10 @@ export const Integration: React.FC<IntegrationProps> = ({
       ? window.location.origin
       : 'https://api.nerve.dev';
 
-  const curlQuickstart = `curl -X POST ${originBase}/api/v1/webhooks/github \\
+  const curlQuickstart = `curl -X POST ${originBase}/api/v1/codespaces/execute \\
   -H "Authorization: Bearer ${activeKey}" \\
-  -H "X-GitHub-Event: issues" \\
   -H "Content-Type: application/json" \\
-  -d '{"action":"opened","repository":{"full_name":"owner/repository"},"issue":{"title":"Unhandled exception"}}'`;
+  -d '{"command":"security audit https://eos.stegverse.org/anchor/test","repo":"workspace"}'`;
 
   const latestMetric = hoveredPoint || metrics30d[metrics30d.length - 1];
 
@@ -2121,7 +2067,7 @@ export const Integration: React.FC<IntegrationProps> = ({
     return 'bg-amber-500';
   };
 
-  const thirdPartyFetchSnippet = `// Third-Party App Callout to Nerve Engine & REST APIs (CORS enabled)
+  const thirdPartyFetchSnippet = `// Third-Party App Callout to Nerve Engine & Security Audit API (CORS enabled)
 const response = await fetch(\`\${window.location.origin}/api/v1/engine/call\`, {
   method: 'POST',
   headers: {
@@ -2132,7 +2078,11 @@ const response = await fetch(\`\${window.location.origin}/api/v1/engine/call\`, 
   body: JSON.stringify({
     engine: '${selectedEngineModule}',
     action: 'execute',
-    payload: { repo: '${trackedRepoKeys[0] || 'owner/repository'}', branch: 'main', lineNumber: 42 }
+    payload: {
+      repo: '${trackedRepoKeys[0] || 'vitejs/vite'}',
+      command: 'security audit https://eos.stegverse.org/anchor/test',
+      targetUrl: 'https://eos.stegverse.org/anchor/test'
+    }
   })
 });
 const data = await response.json();`;
@@ -2209,6 +2159,9 @@ const data = await response.json();`;
     'ansi.color_schemes',
     'explorer.tree',
     'codespaces.exec',
+    'codespaces.http_probe',
+    'codespaces.tls_inspect',
+    'codespaces.security_audit',
     'codespaces.multi_terminal',
     'codespaces.split_terminal',
     'codespaces.macros',
@@ -2221,6 +2174,7 @@ const data = await response.json();`;
     'codespaces.line_numbers',
     'codespaces.terminal_theme',
     'codespaces.resource_telemetry',
+    'incidents.multi_scope_dispatch',
     'ssh.keys',
     'ssh.generate',
     'ssh.universal_remotes',
@@ -2533,10 +2487,10 @@ const data = await response.json();`;
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 {filteredCiFeed.map((item) => {
-                  const last5Builds =
+                  const last5Builds: CiBuildHistoryItem[] =
                     item.recentBuilds && item.recentBuilds.length > 0
                       ? item.recentBuilds.slice(0, 5)
-                      : getDefaultRecentBuilds(item.status, item.latestCommit);
+                      : [];
                   const isTooltipOpen = hoveredStatusRepo === item.repo;
 
                   return (
@@ -2580,11 +2534,16 @@ const data = await response.json();`;
                               </div>
 
                               <div className="space-y-1">
-                                {last5Builds.map((b) => (
-                                  <div
-                                    key={`${item.repo}-${b.buildId}-${b.timestamp}`}
-                                    className="flex items-center justify-between text-[11px] font-mono py-1 px-1.5 rounded bg-[#f6f8fa] dark:bg-[#0d1117]"
-                                  >
+                                {last5Builds.length === 0 ? (
+                                  <div className="text-[11px] text-[#656d76] dark:text-[#8b949e] py-1">
+                                    No GitHub Actions runs recorded.
+                                  </div>
+                                ) : (
+                                  last5Builds.map((b) => (
+                                    <div
+                                      key={`${item.repo}-${b.buildId}-${b.timestamp}`}
+                                      className="flex items-center justify-between text-[11px] font-mono py-1 px-1.5 rounded bg-[#f6f8fa] dark:bg-[#0d1117]"
+                                    >
                                     <div className="flex items-center gap-1.5">
                                       <span
                                         className={`w-1.5 h-1.5 rounded-full ${getStatusDotClasses(
@@ -2600,7 +2559,8 @@ const data = await response.json();`;
                                       {b.status} · {b.duration}
                                     </span>
                                   </div>
-                                ))}
+                                  ))
+                                )}
                               </div>
                             </div>
                           )}
@@ -2677,7 +2637,7 @@ const data = await response.json();`;
                         <span className="text-[#1f2328] dark:text-[#e6edf3]">{stat.latestReportedLabel}</span>
                       </div>
                       <div className="flex items-center justify-between">
-                        <span>PR Merged</span>
+                        <span>Resolved</span>
                         <span className="text-[#1f2328] dark:text-[#e6edf3]">{stat.latestMergedLabel}</span>
                       </div>
                     </div>
@@ -3120,10 +3080,11 @@ const data = await response.json();`;
                   </span>
                   <button
                     type="button"
-                    onClick={handlePopulateSampleEd25519}
-                    className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer font-medium"
+                    disabled={isSubmittingGitHubKey}
+                    onClick={() => void handleGenerateRealEd25519ForGitHub()}
+                    className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer font-medium disabled:opacity-50"
                   >
-                    + Sample ed25519 Key
+                    + Generate Real ed25519 Key
                   </button>
                 </div>
 
@@ -3415,6 +3376,8 @@ const data = await response.json();`;
                   onChange={(e) => setSelectedEngineModule(e.target.value)}
                   className="px-2.5 py-1.5 text-xs font-mono rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] text-[#1f2328] dark:text-[#e6edf3] cursor-pointer max-w-[260px]"
                 >
+                  <option value="codespaces">codespaces (Live Terminal, HTTP Probes &amp; Security CLI)</option>
+                  <option value="incidents">incidents (Multi-Scope /bug: Repo, App, Security)</option>
                   <option value="nerve_shark">nerve_shark (Dual-Mode Chatbox &amp; Code AI)</option>
                   <option value="profile_sync">profile_sync (Multi-Platform Same-Email Sync)</option>
                   <option value="incident_workflow_control">incident_workflow_control (STOP / Cancel / Delete Log)</option>
@@ -3424,7 +3387,7 @@ const data = await response.json();`;
                   <option value="p2p_message_search">p2p_message_search (In-Chat Search)</option>
                   <option value="p2p_message_lifecycle">p2p_message_lifecycle (Edit &amp; Delete)</option>
                   <option value="users_by_email">users_by_email (Email-Linked @users)</option>
-                  <option value="triage">triage (Automated CI Log Triage)</option>
+                  <option value="triage">triage (Automated CI &amp; Security Log Triage)</option>
                   <option value="p2p_datachannel">p2p_datachannel (WebRTC 16KB Stream)</option>
                   <option value="terminal_log_export">terminal_log_export (.txt Log Export)</option>
                   <option value="firebase_firestore">firebase_firestore (Firestore Sync)</option>
@@ -3435,10 +3398,8 @@ const data = await response.json();`;
                   <option value="third_party_ssh">third_party_ssh (GitLab/Bitbucket SSH)</option>
                   <option value="p2p_e2ee">p2p_e2ee (AES-GCM-256 Verification)</option>
                   <option value="offline_flush">offline_flush (Offline Queue Flush)</option>
-                  <option value="syntax">syntax (Deep-Link AST Parser)</option>
-                  <option value="codespaces">codespaces (Cloud Container Exec)</option>
-                  <option value="incidents">incidents (/bug Dispatch)</option>
-                  <option value="ci_telemetry">ci_telemetry (30-Day Trends &amp; MTTR)</option>
+                  <option value="syntax">syntax (Deep-Link &amp; Live Repo Parser)</option>
+                  <option value="ci_telemetry">ci_telemetry (GitHub Actions Trends &amp; MTTR)</option>
                   <option value="ssh_surface">ssh_surface (Universal SSH Auth)</option>
                   <option value="trust">trust (PoW &amp; Follow Graph)</option>
                   <option value="sovereignty">sovereignty (Focus Switch)</option>
@@ -3839,16 +3800,16 @@ const data = await response.json();`;
                     </h3>
                   </div>
                   <p className="text-xs sm:text-sm text-[#656d76] dark:text-[#8b949e] leading-relaxed">
-                    Ask plain-English questions about Live/Test API keys, SSH keys, GitHub webhooks, third-party engine callouts, or request ready-to-paste integration code.
+                    Ask plain-English questions about Live/Test API keys, live HTTP/TLS &amp; security probes, multi-scope /bug incidents, SSH keys, webhooks, or SDKs.
                   </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {[
                     'How do I connect my app with a Live API key?',
-                    'How do I set up SSH keys for GitHub or GitLab?',
+                    'How do I run a live security audit or HTTP probe via API?',
                     'How do I verify my Vercel deployment and Gemini API?',
-                    'Show me a webhook payload for GitHub issues',
+                    'Show me a multi-scope /bug incident payload',
                   ].map((starter) => (
                     <button
                       key={starter}
