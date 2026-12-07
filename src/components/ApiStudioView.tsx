@@ -64,9 +64,9 @@ const API_ENDPOINTS: EndpointSpec[] = [
     id: 'codespaces',
     label: '4. Codespace Cloud Execution',
     path: '/api/v1/codespaces/execute',
-    summary: 'Run test suites or git operations inside paired ephemeral cloud containers.',
+    summary: 'Run test suites, git operations, and test terminal security workflows (curl, PowerShell, anchor test, security audit, jwt decode, ssl check) inside paired ephemeral cloud containers.',
     defaultBody: {
-      command: 'npm test',
+      command: 'curl -i -A "anchor-test-client/1.0" https://api.nerve.dev/v1/trust/verify-mutual',
       repo: 'acme-cloud/edge-router',
       branch: 'fix/mobile-stream-guard',
       patchApplied: true,

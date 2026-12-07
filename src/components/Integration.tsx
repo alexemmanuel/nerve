@@ -188,10 +188,10 @@ const LIVE_ENDPOINTS: Array<{
   },
   {
     id: 'codespaces',
-    label: '4. Cloud Exec',
+    label: '4. Terminal & Security CLI',
     path: '/api/v1/codespaces/execute',
     defaultBody: {
-      command: 'npm test',
+      command: 'curl -i -A "anchor-test-client/1.0" https://api.nerve.dev/v1/trust/verify-mutual',
       repo: 'owner/repository',
       branch: 'main',
       patchApplied: true,
