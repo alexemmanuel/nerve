@@ -552,9 +552,9 @@ const LIVE_ENDPOINTS: Array<{
     label: '34. Follow Graph Sync',
     path: '/api/v1/trust/follow',
     defaultBody: {
-      initiatorHandle: 'developer-a',
+      followerHandle: 'developer-a',
       targetHandle: 'developer-b',
-      follow: true,
+      action: 'follow',
     },
   },
 ];
@@ -1380,6 +1380,11 @@ export const Integration: React.FC<IntegrationProps> = ({
       case 'offline_flush':
         return {
           queue: [{ id: 'off_01', type: 'bug_dispatch' }],
+        };
+      case 'health_probe':
+        return {
+          probe: 'gemini',
+          contactEmail: callerEmail,
         };
       default:
         return {
@@ -2623,76 +2628,88 @@ const data = await response.json();`;
                   return (
                     <div
                       key={item.repo}
-                      className="min-w-0 relative p-3.5 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] flex flex-col justify-between gap-2.5"
+                      className="min-w-0 p-3.5 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] flex flex-col justify-between gap-2.5"
                     >
                       <div className="flex items-center justify-between gap-2 min-w-0">
                         <span className="text-xs font-bold font-mono text-[#1f2328] dark:text-[#e6edf3] truncate">
                           {item.repo}
                         </span>
 
-                        <div
-                          className="relative"
-                          onMouseEnter={() => setHoveredStatusRepo(item.repo)}
-                          onMouseLeave={() => setHoveredStatusRepo(null)}
+                        <button
+                          type="button"
+                          aria-expanded={isTooltipOpen}
+                          title="Toggle Last 5 Builds"
+                          onClick={() => setHoveredStatusRepo(isTooltipOpen ? null : item.repo)}
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer ${getStatusBadgeClasses(
+                            item.status
+                          )}`}
                         >
-                          <button
-                            type="button"
-                            onClick={() => setHoveredStatusRepo(isTooltipOpen ? null : item.repo)}
-                            className={`px-2 py-0.5 rounded-md text-[11px] font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer ${getStatusBadgeClasses(
-                              item.status
-                            )}`}
-                          >
-                            <span
-                              className={`w-2 h-2 rounded-full ${getStatusDotClasses(item.status)}`}
-                            />
-                            <span>{item.status}</span>
-                          </button>
+                          <span
+                            className={`w-2 h-2 rounded-full ${getStatusDotClasses(item.status)}`}
+                          />
+                          <span>{item.status}</span>
+                          <ChevronDown
+                            className={`w-3 h-3 transition-transform ${
+                              isTooltipOpen ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+                      </div>
 
-                          {isTooltipOpen && (
-                            <div
-                              role="tooltip"
-                              className="absolute right-0 top-full mt-1.5 w-64 max-w-[calc(100vw-3rem)] rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#161b22] p-2.5 shadow-xl z-30 space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between border-b border-[#d0d7de] dark:border-[#30363d] pb-1 text-[11px]">
-                                <span className="font-bold text-[#1f2328] dark:text-[#e6edf3]">
-                                  Last 5 Builds
-                                </span>
-                                <span className="font-mono text-[#656d76]">#{item.branch}</span>
+                      {isTooltipOpen && (
+                        <div className="rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] p-2.5 space-y-1.5">
+                          <div className="flex items-center justify-between border-b border-[#d0d7de] dark:border-[#30363d] pb-1 text-[11px]">
+                            <span className="font-bold text-[#1f2328] dark:text-[#e6edf3]">
+                              Last 5 Builds
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-[#656d76] dark:text-[#8b949e]">
+                                #{item.branch}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label={`Close build history for ${item.repo}`}
+                                onClick={() => setHoveredStatusRepo(null)}
+                                className="p-0.5 rounded text-[#656d76] hover:text-[#1f2328] dark:hover:text-[#e6edf3] cursor-pointer"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="space-y-1">
+                            {last5Builds.length === 0 ? (
+                              <div className="text-[11px] text-[#656d76] dark:text-[#8b949e] py-1">
+                                No GitHub Actions runs recorded.
                               </div>
-
-                              <div className="space-y-1">
-                                {last5Builds.length === 0 ? (
-                                  <div className="text-[11px] text-[#656d76] dark:text-[#8b949e] py-1">
-                                    No GitHub Actions runs recorded.
-                                  </div>
-                                ) : (
-                                  last5Builds.map((b) => (
-                                    <div
-                                      key={`${item.repo}-${b.buildId}-${b.timestamp}`}
-                                      className="flex items-center justify-between text-[11px] font-mono py-1 px-1.5 rounded bg-[#f6f8fa] dark:bg-[#0d1117]"
-                                    >
-                                    <div className="flex items-center gap-1.5">
-                                      <span
-                                        className={`w-1.5 h-1.5 rounded-full ${getStatusDotClasses(
-                                          b.status
-                                        )}`}
-                                      />
-                                      <span className="font-semibold text-[#1f2328] dark:text-[#e6edf3]">
-                                        {b.buildId}
-                                      </span>
-                                      <span className="text-[#656d76]">{b.commit}</span>
-                                    </div>
-                                    <span className="text-[#656d76] dark:text-[#8b949e] tabular-nums">
-                                      {b.status} · {b.duration}
+                            ) : (
+                              last5Builds.map((b) => (
+                                <div
+                                  key={`${item.repo}-${b.buildId}-${b.timestamp}`}
+                                  className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] font-mono py-1 px-1.5 rounded bg-[#f6f8fa] dark:bg-[#161b22]"
+                                >
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span
+                                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${getStatusDotClasses(
+                                        b.status
+                                      )}`}
+                                    />
+                                    <span className="font-semibold text-[#1f2328] dark:text-[#e6edf3] shrink-0">
+                                      {b.buildId}
+                                    </span>
+                                    <span className="text-[#656d76] dark:text-[#8b949e] truncate">
+                                      {b.commit}
                                     </span>
                                   </div>
-                                  ))
-                                )}
-                              </div>
-                            </div>
-                          )}
+                                  <span className="text-[#656d76] dark:text-[#8b949e] tabular-nums shrink-0">
+                                    {b.status} · {b.duration}
+                                  </span>
+                                </div>
+                              ))
+                            )}
+                          </div>
                         </div>
-                      </div>
+                      )}
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#d0d7de] dark:border-[#30363d] text-[11px] font-mono text-[#656d76] dark:text-[#8b949e] min-w-0">
                         <span className="min-w-0 truncate">
@@ -4079,7 +4096,7 @@ const data = await response.json();`;
                             type="button"
                             disabled={isIntegrationSharkThinking}
                             onClick={() => void handleSendIntegrationShark(undefined, followUp)}
-                            className="px-2.5 py-1 rounded-md text-[11px] font-medium border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer disabled:opacity-50"
+                            className="px-2.5 py-1 rounded-md text-[11px] font-medium text-left break-words max-w-full border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer disabled:opacity-50"
                           >
                             {followUp}
                           </button>

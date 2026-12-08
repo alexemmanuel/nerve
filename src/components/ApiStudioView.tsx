@@ -180,7 +180,7 @@ const API_ENDPOINTS: EndpointSpec[] = [
     id: 'terminal_log_export',
     label: '12. Terminal Session Log Copy & Export (.txt)',
     path: '/api/v1/terminal/export-logs',
-    summary: 'Copy or export active terminal session (Build or Logs) output as ANSI-stripped raw UTF-8 text.',
+    summary: 'Copy logs via the icon-only top-right pane control or export ANSI-stripped UTF-8 .txt files across inline push-down multi-terminal & split selectors.',
     defaultBody: {
       instanceName: 'terminal',
       subTab: 'build',
@@ -431,6 +431,25 @@ const API_ENDPOINTS: EndpointSpec[] = [
       repo: 'vitejs/vite',
       branch: 'main',
       workflowName: 'CI',
+    },
+  },
+  {
+    id: 'webhooks_events',
+    label: '33. Live Webhook Feed',
+    method: 'GET',
+    path: '/api/v1/webhooks/events',
+    summary: 'Retrieve recent processed GitHub issue and pull request webhook delivery records.',
+    defaultBody: {},
+  },
+  {
+    id: 'trust_follow',
+    label: '34. Mutual Follow Graph Sync',
+    path: '/api/v1/trust/follow',
+    summary: 'Synchronize bilateral follow state between developer peers to unlock E2EE workspace channels.',
+    defaultBody: {
+      followerHandle: 'developer-a',
+      targetHandle: 'developer-b',
+      action: 'follow',
     },
   },
 ];

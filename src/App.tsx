@@ -7608,7 +7608,7 @@ export default function App() {
                                   type="button"
                                   disabled={isSharkThinking}
                                   onClick={() => void handleSendMessage(undefined, followUp)}
-                                  className="px-2.5 py-1 rounded-md text-[11px] font-medium border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer disabled:opacity-50"
+                                  className="px-2.5 py-1 rounded-md text-[11px] font-medium text-left break-words max-w-full border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer disabled:opacity-50"
                                 >
                                   {followUp}
                                 </button>
@@ -7729,7 +7729,7 @@ export default function App() {
             inert={!isCodeDrawerOpen ? true : undefined}
             className={`shrink-0 transition-[max-height,width,opacity,border-color] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
               isCodeDrawerOpen
-                ? 'w-full lg:w-[440px] max-h-[2400px] lg:max-h-none opacity-100 border-t lg:border-t-0 lg:border-l border-[#d0d7de] dark:border-[#30363d] overflow-x-hidden lg:overflow-y-visible'
+                ? 'w-full lg:w-[440px] max-h-[4800px] lg:max-h-none opacity-100 border-t lg:border-t-0 lg:border-l border-[#d0d7de] dark:border-[#30363d] overflow-x-hidden lg:overflow-y-visible'
                 : 'w-full lg:w-0 max-h-0 lg:max-h-none opacity-0 border-t-0 lg:border-l-0 border-transparent overflow-hidden pointer-events-none select-none'
             }`}
           >
@@ -8286,9 +8286,10 @@ export default function App() {
                         })}
 
                         {/* '+' Button: Creates new terminal when only 1 exists, or activates dropdown list of existing terminals when > 1 */}
-                        <div className="relative flex items-center gap-1 shrink-0">
+                        <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
+                            aria-expanded={hasMultipleTerminals ? showTerminalsDropdown : undefined}
                             title={
                               hasMultipleTerminals
                                 ? 'Toggle Open Terminals Dropdown List'
@@ -8296,7 +8297,16 @@ export default function App() {
                             }
                             onClick={() => {
                               if (hasMultipleTerminals) {
-                                setShowTerminalsDropdown((prev) => !prev);
+                                setShowTerminalsDropdown((prev) => {
+                                  const next = !prev;
+                                  if (next) {
+                                    setShowPrimaryInstanceDropdown(false);
+                                    setShowSecondaryInstanceDropdown(false);
+                                    setShowSubTabDropdown(false);
+                                    setShowSecondarySubTabDropdown(false);
+                                  }
+                                  return next;
+                                });
                               } else {
                                 handleCreateNewTerminalInstance();
                               }
@@ -8320,72 +8330,6 @@ export default function App() {
                             >
                               New
                             </button>
-                          )}
-
-                          {/* Dropdown Menu/List for Existing Open Terminals */}
-                          {showTerminalsDropdown && hasMultipleTerminals && (
-                            <div className="absolute left-0 top-full mt-1 w-48 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black shadow-xl z-40 py-1">
-                              {terminalInstances.map((inst, dropIdx) => {
-                                const isCurrent = inst.id === activeTerminalInstance.id;
-                                const instBuildSummary = deriveBuildSubTabSummary(
-                                  inst.subTabs.build
-                                );
-                                return (
-                                  <div
-                                    key={inst.id}
-                                    className={`px-2.5 py-1 text-[11px] font-mono flex items-center justify-between gap-1.5 ${
-                                      isCurrent
-                                        ? 'bg-neutral-900 text-white dark:bg-white dark:text-black font-semibold'
-                                        : 'text-black dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900'
-                                    }`}
-                                  >
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        handleFocusTerminalInstance(inst.id, true);
-                                        setShowTerminalsDropdown(false);
-                                      }}
-                                      className="flex items-center gap-1.5 flex-1 text-left truncate cursor-pointer"
-                                    >
-                                      <span className="text-[9px] opacity-60">#{dropIdx + 1}</span>
-                                      <span
-                                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                          instBuildSummary.status === 'Failing'
-                                            ? 'bg-red-500'
-                                            : instBuildSummary.status === 'Running'
-                                            ? 'bg-amber-400 animate-pulse'
-                                            : 'bg-emerald-500'
-                                        }`}
-                                      />
-                                      <span className="truncate">{inst.name}</span>
-                                      <span className="text-[9px] opacity-70">
-                                        ({inst.subTabs[inst.activeSubTab].label})
-                                      </span>
-                                    </button>
-                                    {inst.isDeletable && (
-                                      <button
-                                        type="button"
-                                        title={`Delete ${inst.name}`}
-                                        onClick={(e) => handleDeleteTerminalInstance(inst.id, e)}
-                                        className="p-0.5 hover:text-red-500 shrink-0 cursor-pointer"
-                                      >
-                                        <Trash2 className="w-3 h-3" />
-                                      </button>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                              <div className="border-t border-neutral-200 dark:border-neutral-800 mt-1 pt-1 px-1">
-                                <button
-                                  type="button"
-                                  onClick={handleCreateNewTerminalInstance}
-                                  className="w-full px-2 py-1 rounded text-left text-[11px] font-mono flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:bg-neutral-100 dark:hover:bg-neutral-900 cursor-pointer"
-                                >
-                                  <Plus className="w-3 h-3" />
-                                  <span>New Terminal (Alt+T)</span>
-                                </button>
-                              </div>
-                            </div>
                           )}
                         </div>
                       </div>
@@ -8444,6 +8388,108 @@ export default function App() {
                         </button>
                       </div>
                     </div>
+
+                    {/* Inline Push-Down Open Terminals Selector Panel (Prevents clipping & overlap across narrow drawers) */}
+                    {showTerminalsDropdown && hasMultipleTerminals && (
+                      <div className="p-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 space-y-1.5 text-xs font-mono text-black dark:text-white">
+                        <div className="flex items-center justify-between gap-2 pb-1 border-b border-neutral-200 dark:border-neutral-800">
+                          <span className="text-[11px] font-semibold text-black dark:text-white">
+                            Open Terminals ({terminalInstances.length})
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleCreateNewTerminalInstance();
+                                setShowTerminalsDropdown(false);
+                              }}
+                              className="px-2 py-0.5 rounded border border-blue-500/40 bg-blue-500/10 text-[11px] font-mono text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 flex items-center gap-1 cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>New Terminal</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Close open terminals list"
+                              onClick={() => setShowTerminalsDropdown(false)}
+                              className="p-1 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-neutral-600 dark:text-neutral-300 hover:text-black dark:hover:text-white cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="space-y-1 max-h-44 overflow-y-auto">
+                          {terminalInstances.map((inst, dropIdx) => {
+                            const isCurrent = inst.id === activeTerminalInstance.id;
+                            const instBuildSummary = deriveBuildSubTabSummary(inst.subTabs.build);
+                            return (
+                              <div
+                                key={inst.id}
+                                className={`px-2 py-1.5 rounded border text-[11px] font-mono flex items-center justify-between gap-2 transition-colors ${
+                                  isCurrent
+                                    ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                    : 'bg-white dark:bg-black text-black dark:text-white border-neutral-200 dark:border-neutral-800 hover:border-blue-500'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    handleFocusTerminalInstance(inst.id, true);
+                                    setShowTerminalsDropdown(false);
+                                  }}
+                                  className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
+                                >
+                                  <span
+                                    className={`text-[10px] px-1 rounded font-bold shrink-0 ${
+                                      isCurrent
+                                        ? 'bg-blue-800 text-white'
+                                        : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300'
+                                    }`}
+                                  >
+                                    #{dropIdx + 1}
+                                  </span>
+                                  <span
+                                    className={`w-2 h-2 rounded-full shrink-0 ${
+                                      instBuildSummary.status === 'Failing'
+                                        ? 'bg-red-500'
+                                        : instBuildSummary.status === 'Running'
+                                        ? 'bg-amber-400 animate-pulse'
+                                        : isCurrent
+                                        ? 'bg-white'
+                                        : 'bg-emerald-500'
+                                    }`}
+                                  />
+                                  <span className="truncate font-semibold">{inst.name}</span>
+                                  <span
+                                    className={`text-[10px] shrink-0 ${
+                                      isCurrent
+                                        ? 'text-white/85'
+                                        : 'text-neutral-500 dark:text-neutral-400'
+                                    }`}
+                                  >
+                                    ({inst.subTabs[inst.activeSubTab].label})
+                                  </span>
+                                </button>
+                                {inst.isDeletable && (
+                                  <button
+                                    type="button"
+                                    title={`Delete ${inst.name}`}
+                                    onClick={(e) => handleDeleteTerminalInstance(inst.id, e)}
+                                    className={`p-1 rounded shrink-0 cursor-pointer transition-colors ${
+                                      isCurrent
+                                        ? 'text-white/85 hover:bg-blue-700 hover:text-white'
+                                        : 'text-neutral-500 hover:text-red-500 hover:bg-neutral-100 dark:hover:bg-neutral-900'
+                                    }`}
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Context Menu Popover for Quickly Renaming a Terminal Session Instance (max 8 chars, no space or .) */}
                     {terminalTabContextMenu && (
@@ -8558,130 +8604,58 @@ export default function App() {
                         <div className="space-y-1.5 text-xs font-mono text-black dark:text-white">
                           <div className="flex flex-wrap items-center justify-between gap-1.5">
                             <div className="flex flex-wrap items-center gap-1 min-w-0">
-                              {/* Primary Terminal Instance Holder Dropdown (when in Split View, allows picking any existing terminal e.g. t3) */}
+                              {/* Primary Terminal Instance Holder Trigger (when in Split View, allows picking any existing terminal e.g. t3) */}
                               {effectiveSplitDirection !== 'none' && (
-                                <div className="relative shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      handleFocusTerminalInstance(primaryPaneInstance.id, false);
-                                      setShowPrimaryInstanceDropdown((prev) => !prev);
-                                      setShowSubTabDropdown(false);
-                                      setShowSecondaryInstanceDropdown(false);
-                                      setShowSecondarySubTabDropdown(false);
-                                    }}
-                                    className="px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white font-semibold cursor-pointer"
-                                  >
-                                    <span>{primaryTermDisplay}</span>
-                                    <ChevronDown className="w-3 h-3 shrink-0" />
-                                  </button>
-
-                                  {showPrimaryInstanceDropdown && (
-                                    <div className="absolute left-0 mt-1 w-28 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black shadow-xl z-40 py-1">
-                                      {terminalInstances.map((inst) => {
-                                        const isPrimarySelected =
-                                          inst.id === primaryPaneInstance.id;
-                                        return (
-                                          <button
-                                            key={inst.id}
-                                            type="button"
-                                            onClick={() => {
-                                              if (inst.id === secondaryPaneInstance.id) {
-                                                setSecondarySplitInstanceId(
-                                                  primaryPaneInstance.id
-                                                );
-                                              }
-                                              setPrimarySplitInstanceId(inst.id);
-                                              setActiveTerminalInstanceId(inst.id);
-                                              setShowPrimaryInstanceDropdown(false);
-                                              setTimeout(
-                                                () => terminalInputRef.current?.focus(),
-                                                20
-                                              );
-                                            }}
-                                            className={`w-full px-2.5 py-1 text-left text-[11px] font-mono flex items-center justify-between cursor-pointer ${
-                                              isPrimarySelected
-                                                ? 'bg-neutral-900 text-white dark:bg-white dark:text-black font-semibold'
-                                                : 'text-black dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900'
-                                            }`}
-                                          >
-                                            <span className="truncate">{inst.name}</span>
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
-                              )}
-
-                              {/* Primary Build / Logs Dropdown Trigger (separate from terminal holder) */}
-                              <div className="relative shrink-0">
                                 <button
                                   type="button"
+                                  aria-expanded={showPrimaryInstanceDropdown}
                                   onClick={() => {
                                     handleFocusTerminalInstance(primaryPaneInstance.id, false);
-                                    setShowSubTabDropdown((prev) => !prev);
-                                    setShowPrimaryInstanceDropdown(false);
+                                    setShowPrimaryInstanceDropdown((prev) => !prev);
+                                    setShowSubTabDropdown(false);
                                     setShowSecondaryInstanceDropdown(false);
                                     setShowSecondarySubTabDropdown(false);
+                                    setShowTerminalsDropdown(false);
                                   }}
-                                  className="px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white font-semibold cursor-pointer"
+                                  className={`px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border font-semibold shrink-0 cursor-pointer ${
+                                    showPrimaryInstanceDropdown
+                                      ? 'bg-blue-600 text-white border-blue-600'
+                                      : 'bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white'
+                                  }`}
                                 >
-                                  <span
-                                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                      primaryPaneSession.isRunning
-                                        ? 'bg-amber-400 animate-pulse'
-                                        : 'bg-emerald-500'
-                                    }`}
-                                  />
-                                  <span>{primarySubDisplay}</span>
+                                  <span>{primaryTermDisplay}</span>
                                   <ChevronDown className="w-3 h-3 shrink-0" />
                                 </button>
+                              )}
 
-                                {showSubTabDropdown && (
-                                  <div className="absolute left-0 mt-1 w-28 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black shadow-xl z-40 py-1">
-                                    {(['build', 'logs'] as const).map((subKey) => {
-                                      const subTabObj = primaryPaneInstance.subTabs[subKey];
-                                      const isSubActive =
-                                        primaryPaneInstance.activeSubTab === subKey;
-                                      return (
-                                        <button
-                                          key={subKey}
-                                          type="button"
-                                          onClick={() => {
-                                            setTerminalInstances((prev) =>
-                                              prev.map((inst) =>
-                                                inst.id === primaryPaneInstance.id
-                                                  ? { ...inst, activeSubTab: subKey }
-                                                  : inst
-                                              )
-                                            );
-                                            handleFocusTerminalInstance(
-                                              primaryPaneInstance.id,
-                                              true
-                                            );
-                                            setShowSubTabDropdown(false);
-                                          }}
-                                          className={`w-full px-2.5 py-1 text-left text-[11px] font-mono flex items-center justify-between cursor-pointer ${
-                                            isSubActive
-                                              ? 'bg-neutral-900 text-white dark:bg-white dark:text-black font-semibold'
-                                              : 'text-black dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900'
-                                          }`}
-                                        >
-                                          <span>{subTabObj.label}</span>
-                                          <span
-                                            className={`w-1.5 h-1.5 rounded-full ${
-                                              subTabObj.isRunning
-                                                ? 'bg-amber-400 animate-pulse'
-                                                : 'bg-emerald-500'
-                                            }`}
-                                          />
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                )}
-                              </div>
+                              {/* Primary Build / Logs Trigger (separate from terminal holder) */}
+                              <button
+                                type="button"
+                                aria-expanded={showSubTabDropdown}
+                                onClick={() => {
+                                  handleFocusTerminalInstance(primaryPaneInstance.id, false);
+                                  setShowSubTabDropdown((prev) => !prev);
+                                  setShowPrimaryInstanceDropdown(false);
+                                  setShowSecondaryInstanceDropdown(false);
+                                  setShowSecondarySubTabDropdown(false);
+                                  setShowTerminalsDropdown(false);
+                                }}
+                                className={`px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border font-semibold shrink-0 cursor-pointer ${
+                                  showSubTabDropdown
+                                    ? 'bg-blue-600 text-white border-blue-600'
+                                    : 'bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white'
+                                }`}
+                              >
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                    primaryPaneSession.isRunning
+                                      ? 'bg-amber-400 animate-pulse'
+                                      : 'bg-emerald-500'
+                                  }`}
+                                />
+                                <span>{primarySubDisplay}</span>
+                                <ChevronDown className="w-3 h-3 shrink-0" />
+                              </button>
 
                               {/* Split Terminal Controls: H (Horizontal split) and V (Vertical split) — requires > 1 open terminal */}
                               <button
@@ -8697,6 +8671,7 @@ export default function App() {
                                   setShowSecondaryInstanceDropdown(false);
                                   setShowSubTabDropdown(false);
                                   setShowSecondarySubTabDropdown(false);
+                                  setShowTerminalsDropdown(false);
                                   handleToggleSplitTerminal('horizontal');
                                 }}
                                 className={`px-1.5 py-0.5 rounded text-[11px] font-mono border shrink-0 ${
@@ -8722,6 +8697,7 @@ export default function App() {
                                   setShowSecondaryInstanceDropdown(false);
                                   setShowSubTabDropdown(false);
                                   setShowSecondarySubTabDropdown(false);
+                                  setShowTerminalsDropdown(false);
                                   handleToggleSplitTerminal('vertical');
                                 }}
                                 className={`px-1.5 py-0.5 rounded text-[11px] font-mono border shrink-0 ${
@@ -8747,6 +8723,7 @@ export default function App() {
                                   setShowSecondaryInstanceDropdown(false);
                                   setShowSubTabDropdown(false);
                                   setShowSecondarySubTabDropdown(false);
+                                  setShowTerminalsDropdown(false);
                                   handleToggleSplitTerminal('grid');
                                 }}
                                 className={`px-1.5 py-0.5 rounded text-[11px] font-mono border shrink-0 ${
@@ -8811,138 +8788,269 @@ export default function App() {
                               </button>
                             </div>
 
-                            {/* Vertical Split Controls: Two Separate Dropdowns (1: Terminal Instance Holder, 2: Build/Logs Holder) on the exact same line with H and V directly above Clear Terminal */}
+                            {/* Vertical Split Controls: Two Separate Triggers (1: Terminal Instance Holder, 2: Build/Logs Holder) */}
                             {effectiveSplitDirection === 'vertical' && (
                               <div className="flex items-center gap-1 shrink-0">
-                                {/* Dropdown 1: Split Terminal Instance Holder (interchange between existing terminals e.g. t2, t3) */}
-                                <div className="relative">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      handleFocusTerminalInstance(
-                                        secondaryPaneInstance.id,
-                                        false
-                                      );
-                                      setShowSecondaryInstanceDropdown((prev) => !prev);
-                                      setShowSecondarySubTabDropdown(false);
-                                      setShowPrimaryInstanceDropdown(false);
-                                      setShowSubTabDropdown(false);
-                                    }}
-                                    className="px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white font-semibold cursor-pointer"
-                                  >
-                                    <span>{secondaryTermDisplay}</span>
-                                    <ChevronDown className="w-3 h-3 shrink-0" />
-                                  </button>
-                                  {showSecondaryInstanceDropdown && (
-                                    <div className="absolute right-0 mt-1 w-28 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black shadow-xl z-40 py-1">
-                                      {terminalInstances.map((inst) => {
-                                        const isSecSelected =
-                                          inst.id === secondaryPaneInstance.id;
-                                        return (
-                                          <button
-                                            key={inst.id}
-                                            type="button"
-                                            onClick={() => {
-                                              if (inst.id === primaryPaneInstance.id) {
-                                                setPrimarySplitInstanceId(
-                                                  secondaryPaneInstance.id
-                                                );
-                                              }
-                                              setSecondarySplitInstanceId(inst.id);
-                                              setActiveTerminalInstanceId(inst.id);
-                                              setShowSecondaryInstanceDropdown(false);
-                                              setTimeout(
-                                                () => terminalInputRef.current?.focus(),
-                                                20
-                                              );
-                                            }}
-                                            className={`w-full px-2.5 py-1 text-left text-[11px] font-mono flex items-center justify-between cursor-pointer ${
-                                              isSecSelected
-                                                ? 'bg-neutral-900 text-white dark:bg-white dark:text-black font-semibold'
-                                                : 'text-black dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900'
-                                            }`}
-                                          >
-                                            <span className="truncate">{inst.name}</span>
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
+                                {/* Trigger 1: Split Terminal Instance Holder (interchange between existing terminals e.g. t2, t3) */}
+                                <button
+                                  type="button"
+                                  aria-expanded={showSecondaryInstanceDropdown}
+                                  onClick={() => {
+                                    handleFocusTerminalInstance(secondaryPaneInstance.id, false);
+                                    setShowSecondaryInstanceDropdown((prev) => !prev);
+                                    setShowSecondarySubTabDropdown(false);
+                                    setShowPrimaryInstanceDropdown(false);
+                                    setShowSubTabDropdown(false);
+                                    setShowTerminalsDropdown(false);
+                                  }}
+                                  className={`px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border font-semibold shrink-0 cursor-pointer ${
+                                    showSecondaryInstanceDropdown
+                                      ? 'bg-blue-600 text-white border-blue-600'
+                                      : 'bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white'
+                                  }`}
+                                >
+                                  <span>{secondaryTermDisplay}</span>
+                                  <ChevronDown className="w-3 h-3 shrink-0" />
+                                </button>
 
-                                {/* Dropdown 2: Split Build / Logs Holder (interchange between Build and Logs) */}
-                                <div className="relative">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      handleFocusTerminalInstance(
-                                        secondaryPaneInstance.id,
-                                        false
-                                      );
-                                      setShowSecondarySubTabDropdown((prev) => !prev);
-                                      setShowSecondaryInstanceDropdown(false);
-                                      setShowPrimaryInstanceDropdown(false);
-                                      setShowSubTabDropdown(false);
-                                    }}
-                                    className="px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white font-semibold cursor-pointer"
-                                  >
-                                    <span
-                                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                        secondaryPaneSession.isRunning
-                                          ? 'bg-amber-400 animate-pulse'
-                                          : 'bg-emerald-500'
-                                      }`}
-                                    />
-                                    <span>{secondarySubDisplay}</span>
-                                    <ChevronDown className="w-3 h-3 shrink-0" />
-                                  </button>
-                                  {showSecondarySubTabDropdown && (
-                                    <div className="absolute right-0 mt-1 w-28 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black shadow-xl z-40 py-1">
-                                      {(['build', 'logs'] as const).map((subKey) => {
-                                        const subTabObj = secondaryPaneInstance.subTabs[subKey];
-                                        const isSubActive =
-                                          secondaryPaneInstance.activeSubTab === subKey;
-                                        return (
-                                          <button
-                                            key={subKey}
-                                            type="button"
-                                            onClick={() => {
-                                              setTerminalInstances((prev) =>
-                                                prev.map((inst) =>
-                                                  inst.id === secondaryPaneInstance.id
-                                                    ? { ...inst, activeSubTab: subKey }
-                                                    : inst
-                                                )
-                                              );
-                                              handleFocusTerminalInstance(
-                                                secondaryPaneInstance.id,
-                                                true
-                                              );
-                                              setShowSecondarySubTabDropdown(false);
-                                            }}
-                                            className={`w-full px-2.5 py-1 text-left text-[11px] font-mono flex items-center justify-between cursor-pointer ${
-                                              isSubActive
-                                                ? 'bg-neutral-900 text-white dark:bg-white dark:text-black font-semibold'
-                                                : 'text-black dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900'
-                                            }`}
-                                          >
-                                            <span>{subTabObj.label}</span>
-                                            <span
-                                              className={`w-1.5 h-1.5 rounded-full ${
-                                                subTabObj.isRunning
-                                                  ? 'bg-amber-400 animate-pulse'
-                                                  : 'bg-emerald-500'
-                                              }`}
-                                            />
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
+                                {/* Trigger 2: Split Build / Logs Holder (interchange between Build and Logs) */}
+                                <button
+                                  type="button"
+                                  aria-expanded={showSecondarySubTabDropdown}
+                                  onClick={() => {
+                                    handleFocusTerminalInstance(secondaryPaneInstance.id, false);
+                                    setShowSecondarySubTabDropdown((prev) => !prev);
+                                    setShowSecondaryInstanceDropdown(false);
+                                    setShowPrimaryInstanceDropdown(false);
+                                    setShowSubTabDropdown(false);
+                                    setShowTerminalsDropdown(false);
+                                  }}
+                                  className={`px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border font-semibold shrink-0 cursor-pointer ${
+                                    showSecondarySubTabDropdown
+                                      ? 'bg-blue-600 text-white border-blue-600'
+                                      : 'bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white'
+                                  }`}
+                                >
+                                  <span
+                                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                      secondaryPaneSession.isRunning
+                                        ? 'bg-amber-400 animate-pulse'
+                                        : 'bg-emerald-500'
+                                    }`}
+                                  />
+                                  <span>{secondarySubDisplay}</span>
+                                  <ChevronDown className="w-3 h-3 shrink-0" />
+                                </button>
                               </div>
                             )}
                           </div>
+
+                          {/* Inline Push-Down Selectors for Row 2 Controls (Zero clipping or overlap) */}
+                          {showPrimaryInstanceDropdown && effectiveSplitDirection !== 'none' && (
+                            <div className="p-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
+                                <span className="font-semibold text-black dark:text-white">
+                                  Primary Pane Terminal
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label="Close primary pane selector"
+                                  onClick={() => setShowPrimaryInstanceDropdown(false)}
+                                  className="p-0.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800 cursor-pointer"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {terminalInstances.map((inst) => {
+                                  const isPrimarySelected = inst.id === primaryPaneInstance.id;
+                                  return (
+                                    <button
+                                      key={inst.id}
+                                      type="button"
+                                      onClick={() => {
+                                        if (inst.id === secondaryPaneInstance.id) {
+                                          setSecondarySplitInstanceId(primaryPaneInstance.id);
+                                        }
+                                        setPrimarySplitInstanceId(inst.id);
+                                        setActiveTerminalInstanceId(inst.id);
+                                        setShowPrimaryInstanceDropdown(false);
+                                        setTimeout(() => terminalInputRef.current?.focus(), 20);
+                                      }}
+                                      className={`px-2.5 py-1 rounded border text-[11px] font-mono flex items-center gap-1.5 cursor-pointer transition-colors ${
+                                        isPrimarySelected
+                                          ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                          : 'bg-white dark:bg-black text-black dark:text-white border-neutral-300 dark:border-neutral-700 hover:border-blue-500'
+                                      }`}
+                                    >
+                                      <span>{inst.name}</span>
+                                      {isPrimarySelected && <Check className="w-3 h-3 shrink-0" />}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {showSubTabDropdown && (
+                            <div className="p-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
+                                <span className="font-semibold text-black dark:text-white">
+                                  {primaryPaneInstance.name} View Mode
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label="Close view mode selector"
+                                  onClick={() => setShowSubTabDropdown(false)}
+                                  className="p-0.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800 cursor-pointer"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {(['build', 'logs'] as const).map((subKey) => {
+                                  const subTabObj = primaryPaneInstance.subTabs[subKey];
+                                  const isSubActive = primaryPaneInstance.activeSubTab === subKey;
+                                  return (
+                                    <button
+                                      key={subKey}
+                                      type="button"
+                                      onClick={() => {
+                                        setTerminalInstances((prev) =>
+                                          prev.map((inst) =>
+                                            inst.id === primaryPaneInstance.id
+                                              ? { ...inst, activeSubTab: subKey }
+                                              : inst
+                                          )
+                                        );
+                                        handleFocusTerminalInstance(primaryPaneInstance.id, true);
+                                        setShowSubTabDropdown(false);
+                                      }}
+                                      className={`px-2.5 py-1 rounded border text-[11px] font-mono flex items-center gap-1.5 cursor-pointer transition-colors ${
+                                        isSubActive
+                                          ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                          : 'bg-white dark:bg-black text-black dark:text-white border-neutral-300 dark:border-neutral-700 hover:border-blue-500'
+                                      }`}
+                                    >
+                                      <span
+                                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                          subTabObj.isRunning
+                                            ? 'bg-amber-400 animate-pulse'
+                                            : isSubActive
+                                            ? 'bg-white'
+                                            : 'bg-emerald-500'
+                                        }`}
+                                      />
+                                      <span>{subTabObj.label}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {effectiveSplitDirection === 'vertical' && showSecondaryInstanceDropdown && (
+                            <div className="p-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
+                                <span className="font-semibold text-black dark:text-white">
+                                  Secondary Pane Terminal
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label="Close secondary pane selector"
+                                  onClick={() => setShowSecondaryInstanceDropdown(false)}
+                                  className="p-0.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800 cursor-pointer"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {terminalInstances.map((inst) => {
+                                  const isSecSelected = inst.id === secondaryPaneInstance.id;
+                                  return (
+                                    <button
+                                      key={inst.id}
+                                      type="button"
+                                      onClick={() => {
+                                        if (inst.id === primaryPaneInstance.id) {
+                                          setPrimarySplitInstanceId(secondaryPaneInstance.id);
+                                        }
+                                        setSecondarySplitInstanceId(inst.id);
+                                        setActiveTerminalInstanceId(inst.id);
+                                        setShowSecondaryInstanceDropdown(false);
+                                        setTimeout(() => terminalInputRef.current?.focus(), 20);
+                                      }}
+                                      className={`px-2.5 py-1 rounded border text-[11px] font-mono flex items-center gap-1.5 cursor-pointer transition-colors ${
+                                        isSecSelected
+                                          ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                          : 'bg-white dark:bg-black text-black dark:text-white border-neutral-300 dark:border-neutral-700 hover:border-blue-500'
+                                      }`}
+                                    >
+                                      <span>{inst.name}</span>
+                                      {isSecSelected && <Check className="w-3 h-3 shrink-0" />}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {effectiveSplitDirection === 'vertical' && showSecondarySubTabDropdown && (
+                            <div className="p-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
+                                <span className="font-semibold text-black dark:text-white">
+                                  {secondaryPaneInstance.name} View Mode
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label="Close secondary view mode selector"
+                                  onClick={() => setShowSecondarySubTabDropdown(false)}
+                                  className="p-0.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800 cursor-pointer"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {(['build', 'logs'] as const).map((subKey) => {
+                                  const subTabObj = secondaryPaneInstance.subTabs[subKey];
+                                  const isSubActive = secondaryPaneInstance.activeSubTab === subKey;
+                                  return (
+                                    <button
+                                      key={subKey}
+                                      type="button"
+                                      onClick={() => {
+                                        setTerminalInstances((prev) =>
+                                          prev.map((inst) =>
+                                            inst.id === secondaryPaneInstance.id
+                                              ? { ...inst, activeSubTab: subKey }
+                                              : inst
+                                          )
+                                        );
+                                        handleFocusTerminalInstance(secondaryPaneInstance.id, true);
+                                        setShowSecondarySubTabDropdown(false);
+                                      }}
+                                      className={`px-2.5 py-1 rounded border text-[11px] font-mono flex items-center gap-1.5 cursor-pointer transition-colors ${
+                                        isSubActive
+                                          ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                          : 'bg-white dark:bg-black text-black dark:text-white border-neutral-300 dark:border-neutral-700 hover:border-blue-500'
+                                      }`}
+                                    >
+                                      <span
+                                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                          subTabObj.isRunning
+                                            ? 'bg-amber-400 animate-pulse'
+                                            : isSubActive
+                                            ? 'bg-white'
+                                            : 'bg-emerald-500'
+                                        }`}
+                                      />
+                                      <span>{subTabObj.label}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
 
                           {/* Filter Logs & Clear Terminal Row (clears both Build and Logs on the active terminal) */}
                           <div className="flex flex-wrap items-center justify-end gap-1.5">
@@ -9671,12 +9779,13 @@ export default function App() {
 
                       function renderHorizontalSecondaryHeader() {
                         return (
-                        <div className="flex items-center justify-between pb-1.5">
-                          <div className="flex items-center gap-1.5">
-                            {/* Dropdown 1: Split Terminal Instance Holder */}
-                            <div className="relative">
+                        <div className="space-y-1.5 pb-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {/* Trigger 1: Split Terminal Instance Holder */}
                               <button
                                 type="button"
+                                aria-expanded={showSecondaryInstanceDropdown}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   handleFocusTerminalInstance(secondaryPaneInstance.id, false);
@@ -9684,54 +9793,22 @@ export default function App() {
                                   setShowSecondarySubTabDropdown(false);
                                   setShowPrimaryInstanceDropdown(false);
                                   setShowSubTabDropdown(false);
+                                  setShowTerminalsDropdown(false);
                                 }}
-                                className="px-2.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1.5 border bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white font-semibold cursor-pointer"
+                                className={`px-2.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1.5 border font-semibold cursor-pointer ${
+                                  showSecondaryInstanceDropdown
+                                    ? 'bg-blue-600 text-white border-blue-600'
+                                    : 'bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white'
+                                }`}
                               >
                                 <span>{secondaryPaneInstance.name}</span>
-                                <ChevronDown className="w-3 h-3" />
+                                <ChevronDown className="w-3 h-3 shrink-0" />
                               </button>
-                              {showSecondaryInstanceDropdown && (
-                                <div className="absolute left-0 mt-1 w-28 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black shadow-xl z-40 py-1">
-                                  {terminalInstances.map((inst) => {
-                                    const isSecSelected =
-                                      inst.id === secondaryPaneInstance.id;
-                                    return (
-                                      <button
-                                        key={inst.id}
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          if (inst.id === primaryPaneInstance.id) {
-                                            setPrimarySplitInstanceId(
-                                              secondaryPaneInstance.id
-                                            );
-                                          }
-                                          setSecondarySplitInstanceId(inst.id);
-                                          setActiveTerminalInstanceId(inst.id);
-                                          setShowSecondaryInstanceDropdown(false);
-                                          setTimeout(
-                                            () => terminalInputRef.current?.focus(),
-                                            20
-                                          );
-                                        }}
-                                        className={`w-full px-2.5 py-1 text-left text-[11px] font-mono block cursor-pointer ${
-                                          isSecSelected
-                                            ? 'bg-neutral-900 text-white dark:bg-white dark:text-black font-semibold'
-                                            : 'text-black dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900'
-                                        }`}
-                                      >
-                                        {inst.name}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </div>
 
-                            {/* Dropdown 2: Split Build / Logs Holder */}
-                            <div className="relative">
+                              {/* Trigger 2: Split Build / Logs Holder */}
                               <button
                                 type="button"
+                                aria-expanded={showSecondarySubTabDropdown}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   handleFocusTerminalInstance(secondaryPaneInstance.id, false);
@@ -9739,22 +9816,101 @@ export default function App() {
                                   setShowSecondaryInstanceDropdown(false);
                                   setShowPrimaryInstanceDropdown(false);
                                   setShowSubTabDropdown(false);
+                                  setShowTerminalsDropdown(false);
                                 }}
-                                className="px-2.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1.5 border bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white font-semibold cursor-pointer"
+                                className={`px-2.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1.5 border font-semibold cursor-pointer ${
+                                  showSecondarySubTabDropdown
+                                    ? 'bg-blue-600 text-white border-blue-600'
+                                    : 'bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white'
+                                }`}
                               >
                                 <span
-                                  className={`w-1.5 h-1.5 rounded-full ${
+                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                                     secondaryPaneSession.isRunning
                                       ? 'bg-amber-400 animate-pulse'
                                       : 'bg-emerald-500'
                                   }`}
                                 />
                                 <span>{secondaryPaneSession.label}</span>
-                                <ChevronDown className="w-3 h-3" />
+                                <ChevronDown className="w-3 h-3 shrink-0" />
                               </button>
-                              {showSecondarySubTabDropdown && (
-                                <div className="absolute left-0 mt-1 w-28 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black shadow-xl z-40 py-1">
-                                  {(['build', 'logs'] as const).map((subKey) => (
+                            </div>
+                          </div>
+
+                          {/* Inline Push-Down Selectors for Horizontal / Grid Secondary Pane (Zero clipping or overlap) */}
+                          {showSecondaryInstanceDropdown && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="p-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 space-y-1.5 text-xs font-mono"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
+                                <span className="font-semibold text-black dark:text-white">
+                                  Secondary Pane Terminal
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label="Close secondary pane selector"
+                                  onClick={() => setShowSecondaryInstanceDropdown(false)}
+                                  className="p-0.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800 cursor-pointer"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {terminalInstances.map((inst) => {
+                                  const isSecSelected = inst.id === secondaryPaneInstance.id;
+                                  return (
+                                    <button
+                                      key={inst.id}
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (inst.id === primaryPaneInstance.id) {
+                                          setPrimarySplitInstanceId(secondaryPaneInstance.id);
+                                        }
+                                        setSecondarySplitInstanceId(inst.id);
+                                        setActiveTerminalInstanceId(inst.id);
+                                        setShowSecondaryInstanceDropdown(false);
+                                        setTimeout(() => terminalInputRef.current?.focus(), 20);
+                                      }}
+                                      className={`px-2.5 py-1 rounded border text-[11px] font-mono flex items-center gap-1.5 cursor-pointer transition-colors ${
+                                        isSecSelected
+                                          ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                          : 'bg-white dark:bg-black text-black dark:text-white border-neutral-300 dark:border-neutral-700 hover:border-blue-500'
+                                      }`}
+                                    >
+                                      <span>{inst.name}</span>
+                                      {isSecSelected && <Check className="w-3 h-3 shrink-0" />}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {showSecondarySubTabDropdown && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="p-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 space-y-1.5 text-xs font-mono"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
+                                <span className="font-semibold text-black dark:text-white">
+                                  {secondaryPaneInstance.name} View Mode
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label="Close secondary view mode selector"
+                                  onClick={() => setShowSecondarySubTabDropdown(false)}
+                                  className="p-0.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800 cursor-pointer"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {(['build', 'logs'] as const).map((subKey) => {
+                                  const subTabObj = secondaryPaneInstance.subTabs[subKey];
+                                  const isSubActive = secondaryPaneInstance.activeSubTab === subKey;
+                                  return (
                                     <button
                                       key={subKey}
                                       type="button"
@@ -9767,25 +9923,31 @@ export default function App() {
                                               : inst
                                           )
                                         );
-                                        handleFocusTerminalInstance(
-                                          secondaryPaneInstance.id,
-                                          true
-                                        );
+                                        handleFocusTerminalInstance(secondaryPaneInstance.id, true);
                                         setShowSecondarySubTabDropdown(false);
                                       }}
-                                      className={`w-full px-2.5 py-1 text-left text-[11px] font-mono block cursor-pointer ${
-                                        secondaryPaneInstance.activeSubTab === subKey
-                                          ? 'bg-neutral-900 text-white dark:bg-white dark:text-black font-semibold'
-                                          : 'text-black dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900'
+                                      className={`px-2.5 py-1 rounded border text-[11px] font-mono flex items-center gap-1.5 cursor-pointer transition-colors ${
+                                        isSubActive
+                                          ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                          : 'bg-white dark:bg-black text-black dark:text-white border-neutral-300 dark:border-neutral-700 hover:border-blue-500'
                                       }`}
                                     >
-                                      {secondaryPaneInstance.subTabs[subKey].label}
+                                      <span
+                                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                          subTabObj.isRunning
+                                            ? 'bg-amber-400 animate-pulse'
+                                            : isSubActive
+                                            ? 'bg-white'
+                                            : 'bg-emerald-500'
+                                        }`}
+                                      />
+                                      <span>{subTabObj.label}</span>
                                     </button>
-                                  ))}
-                                </div>
-                              )}
+                                  );
+                                })}
+                              </div>
                             </div>
-                          </div>
+                          )}
                         </div>
                         );
                       }

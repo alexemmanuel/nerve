@@ -856,7 +856,7 @@ app.get('/api/v1/engine/manifest', authenticateApiKey, (req, res) => {
       {
         engine: 'codespaces',
         endpoint: '/api/v1/codespaces/execute',
-        description: 'Execute containerized build/test/git commands and test terminal security workflows (curl, PowerShell, anchor test, security audit, jwt decode, ssl check)',
+        description: 'Execute containerized build/test/git commands and test terminal security workflows across inline push-down multi-terminal & split selectors',
       },
       {
         engine: 'nerve_shark',
@@ -901,7 +901,7 @@ app.get('/api/v1/engine/manifest', authenticateApiKey, (req, res) => {
       {
         engine: 'terminal_log_export',
         endpoint: '/api/v1/terminal/export-logs',
-        description: 'Copy or export current terminal session (build or logs) output as ANSI-stripped raw text (plainTextCopy & .txt download)',
+        description: 'Copy logs from the icon-only top-right terminal pane trigger or export current terminal session (build or logs) output as ANSI-stripped raw .txt text',
       },
       {
         engine: 'firebase_firestore',
@@ -1721,9 +1721,12 @@ app.post('/api/v1/engine/call', authenticateApiKey, async (req, res) => {
         format: 'text/plain;charset=utf-8 (.txt)',
         ansiStripped: true,
         clipboardCopyReady: true,
+        paneCopyButtonMode: 'icon_only_inside_pane',
+        inlineTerminalSelectors: true,
+        splitModes: ['none', 'horizontal', 'vertical', 'grid'],
         downloadReady: true,
         endpoint: '/api/v1/terminal/export-logs',
-        scopes: ['codespaces.log_copy', 'codespaces.log_download_txt'],
+        scopes: ['codespaces.multi_terminal', 'codespaces.split_terminal', 'codespaces.log_copy', 'codespaces.log_download_txt'],
       };
       break;
     case 'firebase_firestore':
