@@ -392,7 +392,7 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
           activeReport.issueType === 'app_endpoint' || activeReport.issueType === 'security_audit'
             ? `target ${activeReport.targetUrl || activeReport.repo} (${activeReport.securityProtocol || activeReport.httpMethod || 'CLI probe'}, cmd: ${activeReport.verificationCommand || 'curl/anchor test'})`
             : `${activeReport.repo}#${activeReport.branch}/${activeReport.filePath}:L${activeReport.lineNumber}`;
-        const res = await fetch('/api/v1/ai/collaborate', {
+        const res = await fetch('/api/v1/copilot/collaborate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
@@ -919,7 +919,7 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
 
             {/* Right Column: Issue Summary, Nerve Shark Analysis, Architecture & Logs */}
             <div className="lg:col-span-8 space-y-5">
-              <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#161b22] p-4 space-y-3">
+              <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#161b22] p-4 space-y-3 overflow-hidden min-w-0">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-[#656d76] dark:text-[#8b949e]">
@@ -955,7 +955,7 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
                       onClick={handleTest}
@@ -1013,7 +1013,7 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
               </div>
 
               {/* Nerve Shark Failure Log Analysis */}
-              <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#161b22] p-4 space-y-3">
+              <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#161b22] p-4 space-y-3 overflow-hidden min-w-0">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#d0d7de] dark:border-[#30363d] pb-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
@@ -1098,7 +1098,7 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                     </div>
 
                     <div className="p-3 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-[#0d1117] space-y-2">
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           <span>Suggested Patch</span>
@@ -1123,8 +1123,8 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#161b22] p-4 space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5 [&>*]:min-w-0">
+                <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#161b22] p-4 space-y-3 overflow-hidden min-w-0">
                   <h3 className="text-xs font-semibold text-[#1f2328] dark:text-[#e6edf3] flex items-center gap-1.5 border-b border-[#d0d7de] dark:border-[#30363d] pb-2">
                     <Layers className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                     <span>{isNonRepoIssue ? 'App & Security Context' : 'Architecture Context'}</span>
@@ -1161,8 +1161,8 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                   </div>
                 </div>
 
-                <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#161b22] p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2 border-b border-[#d0d7de] dark:border-[#30363d] pb-2">
+                <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#161b22] p-4 space-y-3 overflow-hidden min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#d0d7de] dark:border-[#30363d] pb-2">
                     <h3 className="text-xs font-semibold text-[#1f2328] dark:text-[#e6edf3] flex items-center gap-1.5">
                       <FileCode className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                       <span>{isNonRepoIssue ? 'Proposed Mitigation' : 'Proposed Patch'}</span>
@@ -1185,7 +1185,7 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
                 </div>
               </div>
 
-              <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#161b22] p-4 space-y-3">
+              <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#161b22] p-4 space-y-3 overflow-hidden min-w-0">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#d0d7de] dark:border-[#30363d] pb-2.5">
                   <h3 className="text-xs font-semibold text-[#1f2328] dark:text-[#e6edf3] flex items-center gap-1.5">
                     <Activity className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />

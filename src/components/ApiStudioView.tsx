@@ -16,10 +16,12 @@ import {
 } from 'lucide-react';
 import { ENGINE_SDK_SPECS } from '../data/mockWorkspaceData';
 import { maskSecretKey, isKeySealed, sealKeyAfterUse } from '../utils/securityEncoding';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 interface EndpointSpec {
   id: string;
   label: string;
+  method?: 'GET' | 'POST';
   path: string;
   summary: string;
   defaultBody: Record<string, unknown>;
@@ -176,9 +178,9 @@ const API_ENDPOINTS: EndpointSpec[] = [
   },
   {
     id: 'terminal_log_export',
-    label: '12. Terminal Session Raw Log Export (.txt)',
+    label: '12. Terminal Session Log Copy & Export (.txt)',
     path: '/api/v1/terminal/export-logs',
-    summary: 'Export active terminal session (Build or Logs) output as an ANSI-stripped raw UTF-8 text file for local review.',
+    summary: 'Copy or export active terminal session (Build or Logs) output as ANSI-stripped raw UTF-8 text.',
     defaultBody: {
       instanceName: 'terminal',
       subTab: 'build',
@@ -314,6 +316,123 @@ const API_ENDPOINTS: EndpointSpec[] = [
       email: 'nervep2p@gmail.com',
     },
   },
+  {
+    id: 'engine_manifest',
+    label: '23. Engine Manifest & Capabilities',
+    method: 'GET',
+    path: '/api/v1/engine/manifest',
+    summary: 'Inspect all registered Nerve v1.8.0 engine modules, endpoints, and supported git remotes.',
+    defaultBody: {},
+  },
+  {
+    id: 'health_gemini_probe',
+    label: '24. Runtime & Live Gemini Probe',
+    method: 'GET',
+    path: '/api/v1/health?probe=gemini',
+    summary: 'Verify Vercel serverless runtime, v1.8.0 status, and live Gemini AQ./AIza connectivity.',
+    defaultBody: {},
+  },
+  {
+    id: 'p2p_signaling_status',
+    label: '25. WebRTC Signaling Status',
+    path: '/api/v1/p2p/signaling-status',
+    summary: 'Verify active WebRTC P2P signaling channel availability and room peer routing.',
+    defaultBody: {
+      roomId: 'global-dev-room',
+    },
+  },
+  {
+    id: 'p2p_e2ee_verify',
+    label: '26. AES-GCM-256 E2EE Verify',
+    path: '/api/v1/p2p/e2ee-verify',
+    summary: 'Validate PBKDF2-SHA256 + AES-GCM-256 key derivation parameters with zero plaintext relay.',
+    defaultBody: {
+      roomId: 'global-dev-room',
+      algorithm: 'AES-GCM-256',
+      iterations: 100000,
+    },
+  },
+  {
+    id: 'p2p_message_lifecycle',
+    label: '27. Encrypted Msg Edit & Delete',
+    path: '/api/v1/p2p/message-lifecycle',
+    summary: 'Synchronize ENCRYPTED_CHAT_EDIT and Delete for Me / Both events across E2EE peer channels.',
+    defaultBody: {
+      action: 'edit',
+      scope: 'both',
+      messageId: 'msg_01',
+      roomId: 'global-dev-room',
+    },
+  },
+  {
+    id: 'p2p_message_search',
+    label: '28. Chat Message Search Engine',
+    path: '/api/v1/p2p/messages/search',
+    summary: 'Search past chat messages across text, senders, deep links, /bug tickets, and Nerve Shark patches.',
+    defaultBody: {
+      channelId: 'developer-b',
+      query: 'anchor',
+      messages: [
+        {
+          id: 'msg_01',
+          senderHandle: 'developer-b',
+          senderName: 'Developer B',
+          senderRole: 'peer',
+          timestamp: '10:12 AM',
+          text: 'Verified https://eos.stegverse.org/anchor/test headers and vitejs/vite#main/package.json:L1.',
+        },
+      ],
+    },
+  },
+  {
+    id: 'p2p_channel_control',
+    label: '29. Channel Close & /exit Parser',
+    path: '/api/v1/p2p/channel-control',
+    summary: 'Close active channels, abort running Nerve Shark completions, or parse /exit syntax.',
+    defaultBody: {
+      channelId: 'nerve-shark',
+      command: '/exit',
+      isSharkThinking: true,
+    },
+  },
+  {
+    id: 'users_by_email',
+    label: '30. Email-Linked @users Lookup',
+    path: '/api/v1/users/by-email',
+    summary: 'Look up verified @users and GitHub handles associated with a signed-in email.',
+    defaultBody: {
+      email: 'nervep2p@gmail.com',
+    },
+  },
+  {
+    id: 'webhook_github',
+    label: '31. GitHub Webhook Dispatch',
+    path: '/api/v1/webhooks/github',
+    summary: 'Dispatch GitHub issue or pull_request webhook events directly into the Incidents pipeline.',
+    defaultBody: {
+      event: 'issues',
+      action: 'opened',
+      repository: { full_name: 'vitejs/vite' },
+      sender: { login: 'developer-a' },
+      issue: {
+        title: 'Audit outbound security headers on preview server',
+        body: 'Triggered from API Studio webhook check on package.json:L1',
+      },
+      filePath: 'package.json',
+      lineNumber: 1,
+    },
+  },
+  {
+    id: 'ci_track_repo',
+    label: '32. Track Repo CI Telemetry',
+    path: '/api/v1/ci/track-repo',
+    summary: 'Register a repository for 30-day CI/CD build trends, MTTR tracking, and Actions status.',
+    defaultBody: {
+      repo: 'vitejs/vite',
+      branch: 'main',
+      workflowName: 'CI',
+    },
+  },
 ];
 
 interface ApiStudioViewProps {
@@ -357,14 +476,10 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
   const [selectedSdkId, setSelectedSdkId] = useState<string>(ENGINE_SDK_SPECS[0].id);
   const [copiedKey, setCopiedKey] = useState<boolean>(false);
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
-  const [showKey, setShowKey] = useState<boolean>(false);
   const [keySealed, setKeySealed] = useState<boolean>(() => isKeySealed(apiKey));
 
   useEffect(() => {
     setKeySealed(isKeySealed(apiKey));
-    if (isKeySealed(apiKey)) {
-      setShowKey(false);
-    }
   }, [apiKey]);
 
   const activeEndpoint = API_ENDPOINTS.find((e) => e.id === selectedEndpointId) || API_ENDPOINTS[0];
@@ -414,15 +529,19 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
   const handleExecuteEndpoint = async () => {
     setIsLoading(true);
     try {
-      const parsedBody = JSON.parse(requestJson);
-      const res = await fetch(activeEndpoint.path, {
-        method: 'POST',
+      const method = activeEndpoint.method || 'POST';
+      const fetchInit: RequestInit = {
+        method,
         headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
+          Authorization: `Bearer ${apiKey}`,
+          ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
         },
-        body: JSON.stringify(parsedBody),
-      });
+      };
+      if (method === 'POST') {
+        const parsedBody = JSON.parse(requestJson);
+        fetchInit.body = JSON.stringify(parsedBody);
+      }
+      const res = await fetch(activeEndpoint.path, fetchInit);
       const data = await res.json();
       setResponseJson(JSON.stringify(data, null, 2));
     } catch (err: any) {
@@ -436,10 +555,9 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
 
   const handleCopy = (text: string, isKey = false) => {
     if (isKey && keySealed) return;
-    navigator.clipboard.writeText(text);
+    void copyTextToClipboard(text);
     if (isKey) {
       setCopiedKey(true);
-      setShowKey(false);
       sealKeyAfterUse(text);
       setKeySealed(true);
       fetch('/api/v1/keys/seal', {
@@ -459,9 +577,9 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
       {/* Top Banner */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-6">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-mono font-bold px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300">
-              NERVE PROTOCOL ENGINE v1.8
+              NERVE PROTOCOL ENGINE v1.8.0
             </span>
             <span className="text-xs text-slate-500 font-mono">Universal Ecosystem Architecture</span>
           </div>
@@ -474,7 +592,7 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex items-center gap-1 p-1 bg-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl self-start">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl self-start max-w-full">
           <button
             onClick={() => setMode('keys')}
             className={`px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
@@ -523,13 +641,13 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto min-w-0">
                 <input
                   type="text"
                   value={keyOrgName}
                   onChange={(e) => setKeyOrgName(e.target.value)}
                   placeholder="App or Organization Name..."
-                  className="px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono"
+                  className="w-full sm:w-48 min-w-0 flex-1 px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono"
                 />
                 <button
                   onClick={handleCreateNewApiKey}
@@ -575,12 +693,12 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
                     key={k.keyId}
                     className="p-3 bg-white dark:bg-slate-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                   >
-                    <div className="flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">{k.name}</span>
-                      <span className="font-mono text-slate-400">({k.keyId})</span>
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+                      <span className="font-semibold text-slate-900 dark:text-slate-100 break-words">{k.name}</span>
+                      <span className="font-mono text-slate-400 break-all">({k.keyId})</span>
                     </div>
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-3 min-w-0">
                       <span className="font-mono text-[11px] text-slate-500">{k.apiKey.substring(0, 18)}...</span>
                       <button
                         onClick={() => {
@@ -665,11 +783,11 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
           </div>
 
           {/* Request & Response */}
-          <div className="md:col-span-8 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 p-5 space-y-4 shadow-sm">
+          <div className="md:col-span-8 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 p-5 space-y-4 shadow-sm overflow-hidden min-w-0">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <div className="text-xs font-mono font-semibold text-blue-600 dark:text-blue-400">
-                  POST {activeEndpoint.path}
+              <div className="min-w-0">
+                <div className="text-xs font-mono font-semibold text-blue-600 dark:text-blue-400 break-all">
+                  {activeEndpoint.method || 'POST'} {activeEndpoint.path}
                 </div>
                 <div className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                   {activeEndpoint.summary}
@@ -689,7 +807,7 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
               Header: Authorization: Bearer {apiKey}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 [&>*]:min-w-0">
               <div className="space-y-1.5">
                 <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
                   Request Payload (JSON)

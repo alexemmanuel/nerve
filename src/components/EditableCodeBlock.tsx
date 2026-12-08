@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Copy, Check, Edit3 } from 'lucide-react';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 interface EditableCodeBlockProps {
   code: string;
@@ -28,18 +29,7 @@ export const EditableCodeBlock: React.FC<EditableCodeBlockProps> = ({
 
   const handleCopy = async () => {
     const textToCopy = isEditing ? draft : code;
-    try {
-      await navigator.clipboard.writeText(textToCopy);
-    } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = textToCopy;
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
-    }
+    await copyTextToClipboard(textToCopy);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };

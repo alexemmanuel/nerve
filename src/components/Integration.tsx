@@ -41,6 +41,7 @@ import {
 import { IntegrationUnlockOverlay } from './IntegrationUnlockOverlay';
 import { EditableCodeBlock, MessageContentWithEditableCode } from './EditableCodeBlock';
 import { maskSecretKey, isKeySealed, sealKeyAfterUse } from '../utils/securityEncoding';
+import { copyTextToClipboard } from '../utils/clipboard';
 import {
   auth,
   githubProvider,
@@ -50,6 +51,7 @@ import {
   signInWithGoogleForGmail,
   getCachedGmailAccessToken,
   setCachedGmailAccessToken,
+  formatAuthErrorMessage,
   User,
 } from '../firebase';
 
@@ -349,7 +351,7 @@ const LIVE_ENDPOINTS: Array<{
   },
   {
     id: 'terminal_export',
-    label: '15. Log Download (.txt)',
+    label: '15. Log Copy & .txt',
     path: '/api/v1/terminal/export-logs',
     defaultBody: {
       instanceName: 'terminal',
@@ -531,6 +533,30 @@ const LIVE_ENDPOINTS: Array<{
       email: NERVE_PROFILE_EMAIL,
     },
   },
+  {
+    id: 'engine_manifest',
+    label: '32. Engine Manifest',
+    method: 'GET',
+    path: '/api/v1/engine/manifest',
+    defaultBody: {},
+  },
+  {
+    id: 'webhooks_events',
+    label: '33. Webhook Feed',
+    method: 'GET',
+    path: '/api/v1/webhooks/events',
+    defaultBody: {},
+  },
+  {
+    id: 'trust_follow',
+    label: '34. Follow Graph Sync',
+    path: '/api/v1/trust/follow',
+    defaultBody: {
+      initiatorHandle: 'developer-a',
+      targetHandle: 'developer-b',
+      follow: true,
+    },
+  },
 ];
 
 // Safe ISO timestamp formatter preventing RangeError: Invalid time value crashes
@@ -575,7 +601,6 @@ export const Integration: React.FC<IntegrationProps> = ({
   const [copiedQuickstart, setCopiedQuickstart] = useState<boolean>(false);
   const [customOrg, setCustomOrg] = useState<string>('');
   const [isCreatingKey, setIsCreatingKey] = useState<boolean>(false);
-  const [showActiveKey, setShowActiveKey] = useState<boolean>(false);
   const [activeKeySealed, setActiveKeySealed] = useState<boolean>(() => isKeySealed(activeKey));
 
   const needsReverificationGate = Boolean(
@@ -1005,9 +1030,6 @@ export const Integration: React.FC<IntegrationProps> = ({
   useEffect(() => {
     const sealed = isKeySealed(activeKey);
     setActiveKeySealed(sealed);
-    if (sealed) {
-      setShowActiveKey(false);
-    }
   }, [activeKey]);
 
   const dispatchAccessCodeWithToken = async (
@@ -1102,8 +1124,10 @@ export const Integration: React.FC<IntegrationProps> = ({
       setGateStep('code');
     } catch (err: any) {
       setGateError(
-        err?.message ||
+        formatAuthErrorMessage(
+          err,
           'Google Sign-In authorization is required to send the verification code to your email.'
+        )
       );
     } finally {
       setIsVerifyingGate(false);
@@ -1136,7 +1160,7 @@ export const Integration: React.FC<IntegrationProps> = ({
       }
     } catch (err: any) {
       console.error('Google confirmation error:', err);
-      setGateError(err?.message || 'Unable to sign in with Google account.');
+      setGateError(formatAuthErrorMessage(err, 'Unable to sign in with Google account.'));
     } finally {
       setIsVerifyingGate(false);
     }
@@ -1159,7 +1183,7 @@ export const Integration: React.FC<IntegrationProps> = ({
         setGateError('Signed in with Google. Enter your target email above and click Send Verification Code.');
       }
     } catch (err: any) {
-      setGateError(err?.message || 'Google Sign-In could not complete.');
+      setGateError(formatAuthErrorMessage(err, 'Google Sign-In could not complete.'));
     } finally {
       setIsVerifyingGate(false);
     }
@@ -1190,7 +1214,7 @@ export const Integration: React.FC<IntegrationProps> = ({
       }
     } catch (err: any) {
       console.error('GitHub confirmation error:', err);
-      setGateError(err?.message || 'Unable to confirm via GitHub email.');
+      setGateError(formatAuthErrorMessage(err, 'Unable to confirm via GitHub email.'));
     } finally {
       setIsVerifyingGate(false);
     }
@@ -1241,35 +1265,134 @@ export const Integration: React.FC<IntegrationProps> = ({
     }
   };
 
+  const getEngineCalloutPayload = (engineId: string): Record<string, unknown> => {
+    const targetRepo = Object.keys(repositories)[0] || 'vitejs/vite';
+    const callerEmail = integrationVerifiedEmail || NERVE_PROFILE_EMAIL;
+    switch (engineId) {
+      case 'codespaces':
+        return {
+          repo: targetRepo,
+          branch: 'main',
+          command: 'security audit https://eos.stegverse.org/anchor/test',
+          targetUrl: 'https://eos.stegverse.org/anchor/test',
+        };
+      case 'incidents':
+        return {
+          issueType: 'security_audit',
+          targetRepo: 'eos.stegverse.org',
+          targetUrl: 'https://eos.stegverse.org/anchor/test',
+          ticketId: 'INC-709',
+        };
+      case 'nerve_shark':
+      case 'triage':
+        return {
+          repo: targetRepo,
+          branch: 'main',
+          filePath: 'package.json',
+          prompt: 'Analyze live headers, TLS posture, and repository dependencies',
+        };
+      case 'profile_sync':
+        return {
+          platform: 'github',
+          username: 'torvalds',
+          signedInEmail: callerEmail,
+        };
+      case 'incident_workflow_control':
+        return {
+          ticketId: 'INC-709',
+          action: 'stop_discard',
+          status: 'Investigating',
+        };
+      case 'navigation_menu':
+        return {
+          isAuthenticated: Boolean(currentUser || _emailSession || integrationVerifiedEmail),
+        };
+      case 'p2p_channel_control':
+        return {
+          action: 'close',
+          command: '/exit',
+          channelId: 'nerve-shark',
+          isSharkThinking: true,
+        };
+      case 'p2p_message_search':
+        return {
+          channelId: 'developer-b',
+          query: 'anchor',
+          repo: targetRepo,
+          filePath: 'package.json',
+          lineNumber: 1,
+        };
+      case 'p2p_message_lifecycle':
+        return {
+          action: 'edit',
+          scope: 'both',
+          messageId: 'msg_01',
+        };
+      case 'users_by_email':
+        return {
+          email: callerEmail,
+        };
+      case 'terminal_log_export':
+        return {
+          instanceName: 'terminal',
+          subTab: 'build',
+        };
+      case 'pull_request_diff':
+        return {
+          ticketId: 'INC-709',
+          repo: targetRepo,
+          branch: 'main',
+          filePath: 'package.json',
+        };
+      case 'syntax':
+        return {
+          text: `${targetRepo}#main/package.json:L1`,
+          repo: targetRepo,
+          branch: 'main',
+          filePath: 'package.json',
+          lineNumber: 1,
+        };
+      case 'p2p_datachannel':
+      case 'p2p_e2ee':
+        return {
+          roomId: 'global-dev-room',
+        };
+      case 'third_party_ssh':
+        return {
+          provider: 'gitlab',
+          host: 'gitlab.com',
+          keyType: 'ed25519',
+        };
+      case 'peer_lifecycle':
+        return {
+          operation: 'track',
+          peerHandle: '@developer-b',
+        };
+      case 'trust':
+        return {
+          proofOfWorkCommits: 128,
+        };
+      case 'sovereignty':
+        return {
+          developerHandle: 'developer-a',
+          globalFocusMode: true,
+        };
+      case 'offline_flush':
+        return {
+          queue: [{ id: 'off_01', type: 'bug_dispatch' }],
+        };
+      default:
+        return {
+          repo: targetRepo,
+          signedInEmail: callerEmail,
+        };
+    }
+  };
+
   const handleCallThirdPartyEngine = async () => {
     setIsCallingEngine(true);
     try {
-      const targetRepo = trackedRepoKeys[0] || 'vitejs/vite';
-      const payloadForEngine: Record<string, unknown> = {
-        repo: targetRepo,
-        branch: 'main',
-        filePath: 'package.json',
-        lineNumber: 1,
-        command:
-          selectedEngineModule === 'p2p_channel_control'
-            ? '/exit'
-            : selectedEngineModule === 'codespaces'
-            ? 'security audit https://eos.stegverse.org/anchor/test'
-            : 'npm test',
-        targetUrl: 'https://eos.stegverse.org/anchor/test',
-        issueType: 'security_audit',
-        query: 'anchor',
-        channelId: 'nerve-shark',
-        isSharkThinking: true,
-        platform: 'github',
-        username: 'torvalds',
-        signedInEmail: integrationVerifiedEmail || NERVE_PROFILE_EMAIL,
-        isAuthenticated: Boolean(currentUser || _emailSession || integrationVerifiedEmail),
-        ticketId: 'INC-709',
-        action: selectedEngineModule === 'incident_workflow_control' ? 'stop_discard' : 'execute',
-        status: 'Investigating',
-        prompt: 'Analyze live headers, TLS posture, and repository dependencies',
-      };
+      const payloadForEngine = getEngineCalloutPayload(selectedEngineModule);
 
       const res = await fetch('/api/v1/engine/call', {
         method: 'POST',
@@ -1507,7 +1630,7 @@ export const Integration: React.FC<IntegrationProps> = ({
   };
 
   const handleCopySshItem = (text: string, token: string) => {
-    navigator.clipboard.writeText(text);
+    void copyTextToClipboard(text);
     setCopiedSshId(token);
     setTimeout(() => setCopiedSshId(null), 2000);
   };
@@ -1658,7 +1781,7 @@ export const Integration: React.FC<IntegrationProps> = ({
   };
 
   const handleCopyGitHubKey = (keyText: string, id: number) => {
-    navigator.clipboard.writeText(keyText);
+    void copyTextToClipboard(keyText);
     setCopiedGitHubKeyId(id);
     setTimeout(() => setCopiedGitHubKeyId(null), 2000);
   };
@@ -1971,10 +2094,9 @@ export const Integration: React.FC<IntegrationProps> = ({
 
   const handleCopy = (text: string, type: 'key' | 'snippet' | 'quickstart') => {
     if (type === 'key' && activeKeySealed) return;
-    navigator.clipboard.writeText(text);
+    void copyTextToClipboard(text);
     if (type === 'key') {
       setCopiedKey(true);
-      setShowActiveKey(false);
       sealKeyAfterUse(text);
       setActiveKeySealed(true);
       fetch('/api/v1/keys/seal', {
@@ -2000,7 +2122,6 @@ export const Integration: React.FC<IntegrationProps> = ({
     try {
       await onGenerateNewKey(customOrg.trim() || 'Production Integration', keyEnvironment);
       setCustomOrg('');
-      setShowActiveKey(false);
     } finally {
       setIsCreatingKey(false);
     }
@@ -2067,7 +2188,16 @@ export const Integration: React.FC<IntegrationProps> = ({
     return 'bg-amber-500';
   };
 
-  const thirdPartyFetchSnippet = `// Third-Party App Callout to Nerve Engine & Security Audit API (CORS enabled)
+  const formattedEnginePayload = JSON.stringify(
+    getEngineCalloutPayload(selectedEngineModule),
+    null,
+    2
+  )
+    .split('\n')
+    .map((line, i) => (i === 0 ? line : `    ${line}`))
+    .join('\n');
+
+  const thirdPartyFetchSnippet = `// Third-Party App Callout to Nerve Engine API (CORS enabled)
 const response = await fetch(\`\${window.location.origin}/api/v1/engine/call\`, {
   method: 'POST',
   headers: {
@@ -2078,11 +2208,7 @@ const response = await fetch(\`\${window.location.origin}/api/v1/engine/call\`, 
   body: JSON.stringify({
     engine: '${selectedEngineModule}',
     action: 'execute',
-    payload: {
-      repo: '${trackedRepoKeys[0] || 'vitejs/vite'}',
-      command: 'security audit https://eos.stegverse.org/anchor/test',
-      targetUrl: 'https://eos.stegverse.org/anchor/test'
-    }
+    payload: ${formattedEnginePayload}
   })
 });
 const data = await response.json();`;
@@ -2166,6 +2292,7 @@ const data = await response.json();`;
     'codespaces.split_terminal',
     'codespaces.macros',
     'codespaces.log_filter',
+    'codespaces.log_copy',
     'codespaces.log_download_txt',
     'codespaces.history',
     'codespaces.autoscroll',
@@ -2174,7 +2301,6 @@ const data = await response.json();`;
     'codespaces.line_numbers',
     'codespaces.terminal_theme',
     'codespaces.resource_telemetry',
-    'incidents.multi_scope_dispatch',
     'ssh.keys',
     'ssh.generate',
     'ssh.universal_remotes',
@@ -2184,10 +2310,11 @@ const data = await response.json();`;
     'ci.build_history',
     'copilot.collaborate',
     'shark.collaborate',
+    'shark.cancel',
     'shark.chatbox_guide',
     'shark.multi_turn',
-    'shark.cancel',
     'incidents.dispatch',
+    'incidents.multi_scope_dispatch',
     'incidents.ai_log_triage',
     'incidents.line_numbered_log_triage',
     'incidents.d3_pipeline',
@@ -2346,7 +2473,7 @@ const data = await response.json();`;
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setActiveIntegrationTab('shark')}
@@ -2368,7 +2495,7 @@ const data = await response.json();`;
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-              <div className="p-3 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] space-y-1">
+              <div className="min-w-0 p-3 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] space-y-1">
                 <div className="text-[11px] font-medium text-[#656d76] dark:text-[#8b949e]">
                   Platform Contact Email
                 </div>
@@ -2380,11 +2507,11 @@ const data = await response.json();`;
                 </div>
               </div>
 
-              <div className="p-3 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] space-y-1">
+              <div className="min-w-0 p-3 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] space-y-1">
                 <div className="text-[11px] font-medium text-[#656d76] dark:text-[#8b949e]">
                   Engine &amp; Origin
                 </div>
-                <div className="font-mono font-semibold text-[#1f2328] dark:text-[#e6edf3]">
+                <div className="font-mono font-semibold text-[#1f2328] dark:text-[#e6edf3] truncate">
                   v{profileHealth.engineVersion} · {profileHealth.runtime}
                 </div>
                 <div className="text-[11px] font-mono text-[#656d76] dark:text-[#8b949e] truncate">
@@ -2392,14 +2519,14 @@ const data = await response.json();`;
                 </div>
               </div>
 
-              <div className="p-3 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] space-y-1">
+              <div className="min-w-0 p-3 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] space-y-1">
                 <div className="text-[11px] font-medium text-[#656d76] dark:text-[#8b949e]">
                   Nerve Shark Model
                 </div>
-                <div className="font-mono font-semibold text-[#1f2328] dark:text-[#e6edf3]">
+                <div className="font-mono font-semibold text-[#1f2328] dark:text-[#e6edf3] truncate">
                   {profileHealth.geminiModel}
                 </div>
-                <div className="text-[11px] font-mono text-[#656d76] dark:text-[#8b949e]">
+                <div className="text-[11px] font-mono text-[#656d76] dark:text-[#8b949e] truncate">
                   Key:{' '}
                   {profileHealth.geminiKeyConfigured
                     ? `Configured (${profileHealth.geminiKeyPrefix})`
@@ -2409,11 +2536,11 @@ const data = await response.json();`;
                 </div>
               </div>
 
-              <div className="p-3 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] space-y-1">
+              <div className="min-w-0 p-3 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] space-y-1">
                 <div className="text-[11px] font-medium text-[#656d76] dark:text-[#8b949e]">
                   Live Gemini Probe
                 </div>
-                <div className="font-mono font-semibold text-[#1f2328] dark:text-[#e6edf3]">
+                <div className="font-mono font-semibold text-[#1f2328] dark:text-[#e6edf3] truncate">
                   {profileHealth.geminiLiveProbe
                     ? profileHealth.geminiLiveProbe.active
                       ? `ACTIVE (${profileHealth.geminiLiveProbe.latencyMs}ms)`
@@ -2496,9 +2623,9 @@ const data = await response.json();`;
                   return (
                     <div
                       key={item.repo}
-                      className="relative p-3.5 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] flex flex-col justify-between gap-2.5"
+                      className="min-w-0 relative p-3.5 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] flex flex-col justify-between gap-2.5"
                     >
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center justify-between gap-2 min-w-0">
                         <span className="text-xs font-bold font-mono text-[#1f2328] dark:text-[#e6edf3] truncate">
                           {item.repo}
                         </span>
@@ -2524,7 +2651,7 @@ const data = await response.json();`;
                           {isTooltipOpen && (
                             <div
                               role="tooltip"
-                              className="absolute right-0 top-full mt-1.5 w-64 rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#161b22] p-2.5 shadow-xl z-30 space-y-1.5"
+                              className="absolute right-0 top-full mt-1.5 w-64 max-w-[calc(100vw-3rem)] rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#161b22] p-2.5 shadow-xl z-30 space-y-1.5"
                             >
                               <div className="flex items-center justify-between border-b border-[#d0d7de] dark:border-[#30363d] pb-1 text-[11px]">
                                 <span className="font-bold text-[#1f2328] dark:text-[#e6edf3]">
@@ -2567,8 +2694,8 @@ const data = await response.json();`;
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between pt-2 border-t border-[#d0d7de] dark:border-[#30363d] text-[11px] font-mono text-[#656d76] dark:text-[#8b949e]">
-                        <span>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#d0d7de] dark:border-[#30363d] text-[11px] font-mono text-[#656d76] dark:text-[#8b949e] min-w-0">
+                        <span className="min-w-0 truncate">
                           #{item.branch} · {item.latestCommit}
                         </span>
                         <select
@@ -2620,9 +2747,9 @@ const data = await response.json();`;
                 {repoMttrStats.map((stat) => (
                   <div
                     key={stat.repo}
-                    className="p-3.5 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] space-y-2"
+                    className="min-w-0 p-3.5 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] space-y-2"
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2 min-w-0">
                       <span className="text-xs font-bold font-mono text-[#1f2328] dark:text-[#e6edf3] truncate">
                         {stat.repo}
                       </span>
@@ -2753,18 +2880,18 @@ const data = await response.json();`;
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 w-full sm:w-auto min-w-0">
               <input
                 type="text"
                 value={customOrg}
                 onChange={(e) => setCustomOrg(e.target.value)}
                 placeholder="Label or org name..."
-                className="px-2.5 py-1.5 text-xs rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+                className="min-w-0 flex-1 sm:w-44 px-2.5 py-1.5 text-xs rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
               <button
                 onClick={handleKeyCreation}
                 disabled={isCreatingKey}
-                className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-md flex items-center gap-1 shrink-0 cursor-pointer"
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-md flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>{isCreatingKey ? 'Rolling...' : 'Roll Key'}</span>
@@ -2815,7 +2942,7 @@ const data = await response.json();`;
                   <span>Granted Scopes ({ALL_INTEGRATION_SCOPES.length})</span>
                 </button>
                 {showAllScopes && (
-                  <div className="relative w-48">
+                  <div className="relative w-full sm:w-48">
                     <Search className="w-3 h-3 text-[#656d76] absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="text"
@@ -2926,7 +3053,7 @@ const data = await response.json();`;
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           onClick={() => handleCopySshItem(item.publicKey, `pub-${item.id}`)}
@@ -3074,7 +3201,7 @@ const data = await response.json();`;
                 onSubmit={handleAddGitHubSshKey}
                 className="p-3.5 rounded-md border border-blue-500/40 bg-[#f6f8fa] dark:bg-[#161b22] space-y-3 text-xs"
               >
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-[#1f2328] dark:text-[#e6edf3]">
                     Add New GitHub SSH Key
                   </span>
@@ -3192,7 +3319,7 @@ const data = await response.json();`;
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           onClick={() => handleCopyGitHubKey(item.key, item.id)}
@@ -3231,7 +3358,7 @@ const data = await response.json();`;
       {/* Modal for Adding & Saving SSH Public Keys */}
       {showSshKeyModal && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3">
-          <div className="w-full max-w-md rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#161b22] text-[#1f2328] dark:text-[#e6edf3] p-4 space-y-3.5 shadow-2xl">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#161b22] text-[#1f2328] dark:text-[#e6edf3] p-4 space-y-3.5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-[#d0d7de] dark:border-[#30363d] pb-2.5">
               <div className="flex items-center gap-2">
                 <Shield className="w-4 h-4 text-emerald-500" />
@@ -3271,7 +3398,7 @@ const data = await response.json();`;
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   {(['ed25519', 'rsa'] as const).map((kType) => (
                     <button
@@ -3355,26 +3482,26 @@ const data = await response.json();`;
       {activeIntegrationTab === 'api' && (
         <div className="space-y-4">
           {/* Third-Party Engine Callout Gateway */}
-          <div className="p-4 sm:p-5 rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                <div>
+          <div className="p-4 sm:p-5 rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] space-y-3 overflow-hidden">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
+              <div className="flex items-start sm:items-center gap-2 min-w-0">
+                <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5 sm:mt-0" />
+                <div className="min-w-0">
                   <h2 className="text-sm font-semibold text-[#1f2328] dark:text-[#e6edf3]">
                     Third-Party Engine Callout Gateway
                   </h2>
-                  <p className="text-xs text-[#656d76] dark:text-[#8b949e]">
+                  <p className="text-xs text-[#656d76] dark:text-[#8b949e] break-words">
                     Invoke any Nerve module from external apps or CI via <code className="font-mono">/api/v1/engine/call</code>.
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto min-w-0">
                 <select
                   aria-label="Select engine module to call"
                   value={selectedEngineModule}
                   onChange={(e) => setSelectedEngineModule(e.target.value)}
-                  className="px-2.5 py-1.5 text-xs font-mono rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] text-[#1f2328] dark:text-[#e6edf3] cursor-pointer max-w-[260px]"
+                  className="w-full sm:w-auto sm:max-w-[260px] min-w-0 px-2.5 py-1.5 text-xs font-mono rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] text-[#1f2328] dark:text-[#e6edf3] cursor-pointer"
                 >
                   <option value="codespaces">codespaces (Live Terminal, HTTP Probes &amp; Security CLI)</option>
                   <option value="incidents">incidents (Multi-Scope /bug: Repo, App, Security)</option>
@@ -3389,7 +3516,7 @@ const data = await response.json();`;
                   <option value="users_by_email">users_by_email (Email-Linked @users)</option>
                   <option value="triage">triage (Automated CI &amp; Security Log Triage)</option>
                   <option value="p2p_datachannel">p2p_datachannel (WebRTC 16KB Stream)</option>
-                  <option value="terminal_log_export">terminal_log_export (.txt Log Export)</option>
+                  <option value="terminal_log_export">terminal_log_export (Log Copy &amp; .txt Export)</option>
                   <option value="firebase_firestore">firebase_firestore (Firestore Sync)</option>
                   <option value="peer_lifecycle">peer_lifecycle (Peer Search &amp; Delete)</option>
                   <option value="github_oauth">github_oauth (GitHub OAuth)</option>
@@ -3399,6 +3526,7 @@ const data = await response.json();`;
                   <option value="p2p_e2ee">p2p_e2ee (AES-GCM-256 Verification)</option>
                   <option value="offline_flush">offline_flush (Offline Queue Flush)</option>
                   <option value="syntax">syntax (Deep-Link &amp; Live Repo Parser)</option>
+                  <option value="pull_request_diff">pull_request_diff (Unified &amp; Split PR Diff Review)</option>
                   <option value="ci_telemetry">ci_telemetry (GitHub Actions Trends &amp; MTTR)</option>
                   <option value="ssh_surface">ssh_surface (Universal SSH Auth)</option>
                   <option value="trust">trust (PoW &amp; Follow Graph)</option>
@@ -3408,16 +3536,16 @@ const data = await response.json();`;
                   type="button"
                   onClick={handleCallThirdPartyEngine}
                   disabled={isCallingEngine}
-                  className="px-3 py-1.5 rounded-md text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 flex items-center gap-1.5 cursor-pointer shrink-0"
+                  className="px-3 py-1.5 rounded-md text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 flex items-center justify-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
                 >
-                  <Play className="w-3 h-3" />
+                  <Play className="w-3 h-3 shrink-0" />
                   <span>{isCallingEngine ? 'Calling...' : 'Test Call'}</span>
                 </button>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-              <div className="space-y-1">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 min-w-0">
+              <div className="space-y-1 min-w-0">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-mono text-[11px] text-[#656d76] dark:text-[#8b949e]">
                     fetch() Example
@@ -3425,7 +3553,7 @@ const data = await response.json();`;
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard.writeText(thirdPartyFetchSnippet);
+                      void copyTextToClipboard(thirdPartyFetchSnippet);
                       setCopiedEngineFetch(true);
                       setTimeout(() => setCopiedEngineFetch(false), 2000);
                     }}
@@ -3440,13 +3568,13 @@ const data = await response.json();`;
                 </pre>
               </div>
 
-              <div className="space-y-1">
+              <div className="space-y-1 min-w-0">
                 <div className="text-[11px] font-mono text-[#656d76] dark:text-[#8b949e]">
                   Live Response
                 </div>
                 <div className="h-[155px] overflow-auto rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] p-3 font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
                   {engineCalloutOutput ? (
-                    <pre className="whitespace-pre-wrap">{engineCalloutOutput}</pre>
+                    <pre className="whitespace-pre-wrap break-words">{engineCalloutOutput}</pre>
                   ) : (
                     <div className="h-full flex items-center justify-center text-[#656d76] dark:text-[#8b949e] text-center">
                       Click Test Call to invoke /api/v1/engine/call.
@@ -3484,7 +3612,7 @@ const data = await response.json();`;
               </div>
             </div>
 
-            <div className="flex items-center justify-between text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-mono text-[#656d76] dark:text-[#8b949e]">
                 {activeSdk.platformName} · {activeSdk.language}
               </span>
@@ -3505,18 +3633,18 @@ const data = await response.json();`;
           </div>
 
           {/* Interactive Endpoint Runner */}
-          <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#0d1117] p-4 sm:p-5 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#0d1117] p-4 sm:p-5 space-y-3 overflow-hidden">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
               <h2 className="text-sm font-semibold text-[#1f2328] dark:text-[#e6edf3]">
                 Endpoint Runner ({keyEnvironment.toUpperCase()})
               </h2>
               <button
                 onClick={handleExecuteEndpoint}
                 disabled={isExecuting}
-                className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-md flex items-center gap-1.5 cursor-pointer self-start"
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-md flex items-center gap-1.5 cursor-pointer self-start max-w-full min-w-0"
               >
-                <Play className="w-3 h-3" />
-                <span>
+                <Play className="w-3 h-3 shrink-0" />
+                <span className="truncate">
                   {isExecuting
                     ? 'Running...'
                     : `${activeEndpoint.method || 'POST'} ${activeEndpoint.path}`}
@@ -3584,7 +3712,7 @@ const data = await response.json();`;
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <div className="relative">
                 <button
                   type="button"
@@ -3988,7 +4116,7 @@ const data = await response.json();`;
               value={integrationSharkInput}
               onChange={(e) => setIntegrationSharkInput(e.target.value)}
               placeholder="Ask Nerve Shark about API keys, SSH keys, webhooks, or SDKs... (/clear to reset)"
-              className="flex-1 px-3.5 py-2 text-xs sm:text-sm rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] placeholder:text-[#656d76] dark:placeholder:text-[#8b949e] focus:outline-none focus:ring-1 focus:ring-blue-500"
+              className="flex-1 min-w-0 px-3.5 py-2 text-xs sm:text-sm rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] placeholder:text-[#656d76] dark:placeholder:text-[#8b949e] focus:outline-none focus:ring-1 focus:ring-blue-500"
             />
             {isIntegrationSharkThinking ? (
               <button

@@ -25,6 +25,7 @@ import {
   IncidentWorkflowReport,
   isIncidentResolvedStatus,
 } from '../data/incidentReports';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 export interface DiffLine {
   type: 'add' | 'delete' | 'context' | 'hunk';
@@ -57,10 +58,7 @@ interface PullRequestDiffViewerProps {
 /**
  * Parses a standard git / unified diff string into structured line-by-line objects.
  */
-function parseUnifiedDiff(rawDiff: string, defaultFilename: string): ParsedDiffFile[] {
-  if (!rawDiff || !rawDiff.trim()) {
-    // Return an illustrative bug fix diff if empty
-    rawDiff = `@@ -14,6 +14,9 @@ export function authenticateToken(token: string) {
+const DEFAULT_FALLBACK_DIFF = `@@ -14,6 +14,9 @@ export function authenticateToken(token: string) {
 -  const payload = jwt.decode(token);
 +  if (!token || typeof token !== 'string') {
 +    throw new Error('MISSING_OR_INVALID_TOKEN');
@@ -68,6 +66,10 @@ function parseUnifiedDiff(rawDiff: string, defaultFilename: string): ParsedDiffF
 +  const payload = jwt.verify(token, process.env.API_KEY_SECRET_SALT);
    return payload;
  }`;
+
+function parseUnifiedDiff(rawDiff: string, defaultFilename: string): ParsedDiffFile[] {
+  if (!rawDiff || !rawDiff.trim()) {
+    rawDiff = DEFAULT_FALLBACK_DIFF;
   }
 
   const lines = rawDiff.split('\n');
@@ -186,10 +188,11 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
 
   const defaultFilename = report.implementedFix?.file || report.filePath || 'src/core/patch.ts';
   const rawDiff = report.implementedFix?.diff || '';
+  const effectiveRawDiff = rawDiff.trim() ? rawDiff : DEFAULT_FALLBACK_DIFF;
 
   const parsedFiles = useMemo(() => {
-    return parseUnifiedDiff(rawDiff, defaultFilename);
-  }, [rawDiff, defaultFilename]);
+    return parseUnifiedDiff(effectiveRawDiff, defaultFilename);
+  }, [effectiveRawDiff, defaultFilename]);
 
   const activeFile = parsedFiles[selectedFileIdx] || parsedFiles[0];
 
@@ -210,13 +213,13 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
   const prBranch = `patch/${report.ticketId.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`;
 
   const handleCopyDiff = () => {
-    navigator.clipboard.writeText(rawDiff);
+    void copyTextToClipboard(effectiveRawDiff);
     setCopiedPatch(true);
     setTimeout(() => setCopiedPatch(false), 2000);
   };
 
   const handleDownloadPatch = () => {
-    const blob = new Blob([rawDiff], { type: 'text/plain;charset=utf-8' });
+    const blob = new Blob([effectiveRawDiff], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -595,7 +598,7 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
                         </div>
 
                         {!isHunk && (
-                          <div className="w-8 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                          <div className="w-8 flex items-center justify-center opacity-75 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity shrink-0">
                             <button
                               type="button"
                               onClick={() =>
@@ -611,7 +614,7 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
                       </div>
 
                       {(comments.length > 0 || isCommenting) && (
-                        <div className="bg-[#f6f8fa] dark:bg-[#161b22] border-t border-b border-[#d0d7de] dark:border-[#30363d] p-3 ml-24 space-y-2">
+                        <div className="bg-[#f6f8fa] dark:bg-[#161b22] border-t border-b border-[#d0d7de] dark:border-[#30363d] p-3 ml-4 sm:ml-24 space-y-2">
                           {comments.map((comment) => (
                             <div
                               key={comment.id}
@@ -639,7 +642,7 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
                           ))}
 
                           {isCommenting && (
-                            <div className="flex items-center gap-2 pt-1">
+                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 pt-1">
                               <input
                                 type="text"
                                 value={commentInput}
@@ -649,7 +652,7 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
                                   if (e.key === 'Escape') setActiveCommentLineKey(null);
                                 }}
                                 placeholder="Write a review comment... (Press Enter to post)"
-                                className="flex-1 px-3 py-1.5 text-xs rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] focus:outline-none focus:ring-1 focus:ring-blue-500"
+                                className="flex-1 min-w-0 w-full sm:w-auto px-3 py-1.5 text-xs rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] focus:outline-none focus:ring-1 focus:ring-blue-500"
                                 autoFocus
                               />
                               <button
@@ -755,7 +758,7 @@ export const PullRequestDiffViewer: React.FC<PullRequestDiffViewerProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {onDeployFix && (
             <button
               type="button"

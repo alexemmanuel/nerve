@@ -70,7 +70,7 @@ export const IntegrationUnlockOverlay: React.FC<IntegrationUnlockOverlayProps> =
   onGitHubOAuthConfirm,
 }) => {
   return (
-    <div className="relative flex-1 min-h-[calc(100vh-110px)] w-full overflow-hidden bg-white dark:bg-[#0d1117]">
+    <div className="relative flex-1 min-h-[calc(100vh-110px)] w-full overflow-y-auto overflow-x-hidden bg-white dark:bg-[#0d1117]">
       {/* Redacted Background Shell: zero text or sensitive data in DOM while locked */}
       <div
         aria-hidden="true"
@@ -103,7 +103,7 @@ export const IntegrationUnlockOverlay: React.FC<IntegrationUnlockOverlayProps> =
         role="dialog"
         aria-modal="true"
         aria-labelledby="integration-unlock-title"
-        className="absolute inset-0 z-20 bg-black/55 flex items-center justify-center p-4"
+        className="absolute inset-0 z-20 bg-black/55 flex items-start sm:items-center justify-center p-4 overflow-y-auto"
       >
         <div className="w-full max-w-lg rounded-xl border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#161b22] text-[#1f2328] dark:text-[#e6edf3] shadow-2xl p-5 sm:p-6 space-y-5">
           {requiresReverification && !isUnlockPromptConfirmed ? (

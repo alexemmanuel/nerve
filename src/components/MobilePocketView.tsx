@@ -121,7 +121,7 @@ export const MobilePocketView: React.FC<MobilePocketViewProps> = ({
         <div className="md:col-span-6 flex justify-center">
           <div className="w-full max-w-[390px] rounded-3xl border border-slate-300 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-lg flex flex-col">
             {/* Phone Top Bar */}
-            <div className="px-4 h-14 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-900/90">
+            <div className="px-4 h-14 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-900/90">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-8 h-8 rounded-full bg-blue-600 text-white font-semibold text-xs flex items-center justify-center shrink-0">
                   SM

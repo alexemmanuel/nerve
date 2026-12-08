@@ -100,6 +100,7 @@ import {
 import { evaluateClientTerminalCommand } from './utils/terminalEvaluator';
 import { useWorkspacePersistence } from './hooks/useWorkspacePersistence';
 import { setEnvEncodedStorage, getEnvEncodedStorage } from './utils/securityEncoding';
+import { copyTextToClipboard } from './utils/clipboard';
 import {
   auth,
   githubProvider,
@@ -1104,6 +1105,26 @@ export default function App() {
 
   // Live keyword search/filter for terminal log lines & selected line reference for incident triage
   const [terminalLogFilter, setTerminalLogFilter] = useState<string>('');
+  const [copiedTerminalLogs, setCopiedTerminalLogs] = useState<boolean>(false);
+  const [copiedTerminalPaneId, setCopiedTerminalPaneId] = useState<string | null>(null);
+  const handleCopyTerminalLogs = (instanceId: string, sourceKey: string = instanceId) => {
+    const inst = terminalInstances.find((i) => i.id === instanceId) || activeTerminalInstance;
+    const sess = inst.subTabs[inst.activeSubTab];
+    const fullText = sess.logs
+      .flatMap((block) => (typeof block === 'string' ? block : String(block || '')).split('\n'))
+      .map((line) => line.replace(/\x1b\[[0-9;]*m/g, ''))
+      .join('\n');
+
+    void copyTextToClipboard(fullText).then((copied) => {
+      if (!copied) return;
+      setCopiedTerminalLogs(true);
+      setCopiedTerminalPaneId(sourceKey);
+      setTimeout(() => {
+        setCopiedTerminalLogs(false);
+        setCopiedTerminalPaneId(null);
+      }, 2000);
+    });
+  };
   const [selectedTerminalLogLine, setSelectedTerminalLogLine] = useState<{
     instanceId: string;
     subTab: string;
@@ -3328,34 +3349,12 @@ export default function App() {
   const handleCopyActiveFilePath = () => {
     if (!activeFile) return;
     const fullPath = activeRepo ? `${activeRepo.repo}/${activeFile.path}` : activeFile.path;
-    const finishCopy = () => {
+    void copyTextToClipboard(fullPath).then((copied) => {
+      if (!copied) return;
       setCopiedFilePathFeedback(true);
       if (copiedFilePathTimerRef.current) clearTimeout(copiedFilePathTimerRef.current);
       copiedFilePathTimerRef.current = setTimeout(() => setCopiedFilePathFeedback(false), 1800);
-    };
-
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard
-        .writeText(fullPath)
-        .then(finishCopy)
-        .catch(() => {
-          const el = document.createElement('textarea');
-          el.value = fullPath;
-          el.style.position = 'fixed';
-          el.style.opacity = '0';
-          document.body.appendChild(el);
-          el.select();
-          try {
-            document.execCommand('copy');
-          } catch {
-            // Ignore fallback error
-          }
-          document.body.removeChild(el);
-          finishCopy();
-        });
-    } else {
-      finishCopy();
-    }
+    });
   };
 
   const activePeerKey = activePeer?.handle || selectedPeerHandle || '';
@@ -6996,8 +6995,8 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <div className="relative hidden sm:block w-40 lg:w-48">
+                  <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto sm:shrink-0">
+                    <div className="relative w-full sm:w-40 lg:w-48 order-last sm:order-none">
                       <Search className="w-3.5 h-3.5 text-[#656d76] dark:text-[#8b949e] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
                         type="text"
@@ -7695,7 +7694,7 @@ export default function App() {
                         ? 'Ask Nerve Shark how Nerve works, paste code, or type /exit to close...'
                         : 'Write a message, repo#branch/file:L42, @shark, or /bug...'
                     }
-                    className="flex-1 px-3.5 py-2 text-xs sm:text-sm rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] placeholder:text-[#656d76] dark:placeholder:text-[#8b949e] focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    className="flex-1 min-w-0 px-3.5 py-2 text-xs sm:text-sm rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] placeholder:text-[#656d76] dark:placeholder:text-[#8b949e] focus:outline-none focus:ring-1 focus:ring-blue-500"
                   />
                   {isSharkThinking ? (
                     <button
@@ -7744,7 +7743,7 @@ export default function App() {
               {/* File Header & Repo/File Switcher */}
               <div className="p-3 border-b border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] space-y-2.5">
                 {/* Row 1: Active File Path (hover-to-copy) + Primary Actions */}
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     {activeFile ? (
                       <div className="group flex items-center gap-1.5 min-w-0">
@@ -7851,7 +7850,7 @@ export default function App() {
 
                 {/* Row 2: Dedicated Repository Metadata Bar (No overlap with Share File) */}
                 {activeRepo ? (
-                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#d0d7de]/70 dark:border-[#30363d]/70 text-[11px] font-mono">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#d0d7de]/70 dark:border-[#30363d]/70 text-[11px] font-mono">
                     <div className="flex items-center gap-1.5 min-w-0 text-[#656d76] dark:text-[#8b949e]">
                       <FolderGit2 className="w-3.5 h-3.5 shrink-0" />
                       <span className="truncate font-semibold text-[#1f2328] dark:text-[#e6edf3]">
@@ -8557,8 +8556,8 @@ export default function App() {
 
                       return (
                         <div className="space-y-1.5 text-xs font-mono text-black dark:text-white">
-                          <div className="flex items-center justify-between gap-1 whitespace-nowrap">
-                            <div className="flex items-center gap-1 min-w-0">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1 min-w-0">
                               {/* Primary Terminal Instance Holder Dropdown (when in Split View, allows picking any existing terminal e.g. t3) */}
                               {effectiveSplitDirection !== 'none' && (
                                 <div className="relative shrink-0">
@@ -8946,7 +8945,7 @@ export default function App() {
                           </div>
 
                           {/* Filter Logs & Clear Terminal Row (clears both Build and Logs on the active terminal) */}
-                          <div className="flex items-center justify-end gap-1.5">
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
                             <div className="relative flex-1 sm:w-40 min-w-[120px] max-w-[190px]">
                               <Search className="w-3 h-3 text-neutral-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
                               <input
@@ -9374,25 +9373,48 @@ export default function App() {
 
                     {/* Auto-Scrolling ANSI Escape Sequence Formatted & Live-Filtered Terminal Logs with Draggable Split Handles & Independent Themes */}
                     {(() => {
-                      const renderPrimaryPaneLog = (customStyle?: React.CSSProperties) => (
-                        <div
-                          ref={terminalLogContainerRef}
-                          onClick={() => handleFocusTerminalInstance(primaryPaneInstance.id, true)}
-                          onScroll={handleTerminalLogScroll}
-                          style={customStyle}
-                          className={`min-w-0 overflow-y-auto rounded-lg border p-2.5 font-mono text-[11px] space-y-1 cursor-text transition-colors ${
-                            customStyle ? '' : 'h-32'
-                          } ${
-                            terminalOutputTheme === 'dark'
-                              ? 'bg-black text-white'
-                              : 'bg-white text-black'
-                          } ${
-                            effectiveSplitDirection !== 'none' &&
-                            activeTerminalInstance.id === primaryPaneInstance.id
-                              ? 'border-blue-500 ring-1 ring-blue-500/30'
-                              : 'border-neutral-300 dark:border-neutral-800'
-                          }`}
-                        >
+                      function renderPrimaryPaneLog(customStyle?: React.CSSProperties) {
+                        const isPrimaryCopied = copiedTerminalLogs && copiedTerminalPaneId === `primary-${primaryPaneInstance.id}`;
+                        return (
+                        <div className={`relative min-w-0 ${customStyle ? 'h-full' : ''}`}>
+                          <button
+                            type="button"
+                            aria-label="Copy terminal logs"
+                            title={isPrimaryCopied ? 'Copied!' : 'Copy all terminal log output'}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCopyTerminalLogs(primaryPaneInstance.id, `primary-${primaryPaneInstance.id}`);
+                            }}
+                            className={`absolute right-2.5 top-2 z-20 p-1.5 rounded border transition-colors cursor-pointer ${
+                              terminalOutputTheme === 'dark'
+                                ? 'border-neutral-800 bg-black/80 text-neutral-400 hover:text-white hover:border-neutral-600'
+                                : 'border-neutral-200 bg-white/85 text-neutral-500 hover:text-black hover:border-neutral-400'
+                            }`}
+                          >
+                            {isPrimaryCopied ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-500" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <div
+                            ref={terminalLogContainerRef}
+                            onClick={() => handleFocusTerminalInstance(primaryPaneInstance.id, true)}
+                            onScroll={handleTerminalLogScroll}
+                            style={customStyle}
+                            className={`min-w-0 overflow-y-auto rounded-lg border p-2.5 pr-10 font-mono text-[11px] space-y-1 cursor-text transition-colors ${
+                              customStyle ? '' : 'h-32'
+                            } ${
+                              terminalOutputTheme === 'dark'
+                                ? 'bg-black text-white'
+                                : 'bg-white text-black'
+                            } ${
+                              effectiveSplitDirection !== 'none' &&
+                              activeTerminalInstance.id === primaryPaneInstance.id
+                                ? 'border-blue-500 ring-1 ring-blue-500/30'
+                                : 'border-neutral-300 dark:border-neutral-800'
+                            }`}
+                          >
                           {(() => {
                             const rawFilter = terminalLogFilter.trim();
                             const filterKeyword = rawFilter.toLowerCase();
@@ -9473,11 +9495,9 @@ export default function App() {
                                                     lineNumber: entry.lineNumber,
                                                   }
                                             );
-                                            navigator.clipboard
-                                              ?.writeText(
-                                                `[${primaryPaneInstance.name}:${primaryPaneInstance.activeSubTab}#L${entry.lineNumber}] ${plainLine}`
-                                              )
-                                              .catch(() => {});
+                                            void copyTextToClipboard(
+                                              `[${primaryPaneInstance.name}:${primaryPaneInstance.activeSubTab}#L${entry.lineNumber}] ${plainLine}`
+                                            );
                                           }}
                                           className={`w-8 pr-1.5 text-right select-none tabular-nums shrink-0 border-r cursor-pointer font-mono text-[10px] leading-relaxed ${
                                             isSelectedLine
@@ -9506,26 +9526,51 @@ export default function App() {
                               </>
                             );
                           })()}
+                          </div>
                         </div>
-                      );
+                        );
+                      }
 
-                      const renderSecondaryPaneLog = (customStyle?: React.CSSProperties) => (
-                        <div
-                          ref={secondaryTerminalLogContainerRef}
-                          onClick={() => handleFocusTerminalInstance(secondaryPaneInstance.id, true)}
-                          style={customStyle}
-                          className={`min-w-0 overflow-y-auto rounded-lg border p-2.5 font-mono text-[11px] space-y-1 cursor-text transition-colors ${
-                            customStyle ? '' : 'h-32'
-                          } ${
-                            terminalOutputTheme === 'dark'
-                              ? 'bg-black text-white'
-                              : 'bg-white text-black'
-                          } ${
-                            activeTerminalInstance.id === secondaryPaneInstance.id
-                              ? 'border-blue-500 ring-1 ring-blue-500/30'
-                              : 'border-neutral-300 dark:border-neutral-800'
-                          }`}
-                        >
+                      function renderSecondaryPaneLog(customStyle?: React.CSSProperties) {
+                        const isSecondaryCopied = copiedTerminalLogs && copiedTerminalPaneId === `secondary-${secondaryPaneInstance.id}`;
+                        return (
+                        <div className={`relative min-w-0 ${customStyle ? 'h-full' : ''}`}>
+                          <button
+                            type="button"
+                            aria-label="Copy terminal logs"
+                            title={isSecondaryCopied ? 'Copied!' : 'Copy all terminal log output'}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCopyTerminalLogs(secondaryPaneInstance.id, `secondary-${secondaryPaneInstance.id}`);
+                            }}
+                            className={`absolute right-2.5 top-2 z-20 p-1.5 rounded border transition-colors cursor-pointer ${
+                              terminalOutputTheme === 'dark'
+                                ? 'border-neutral-800 bg-black/80 text-neutral-400 hover:text-white hover:border-neutral-600'
+                                : 'border-neutral-200 bg-white/85 text-neutral-500 hover:text-black hover:border-neutral-400'
+                            }`}
+                          >
+                            {isSecondaryCopied ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-500" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <div
+                            ref={secondaryTerminalLogContainerRef}
+                            onClick={() => handleFocusTerminalInstance(secondaryPaneInstance.id, true)}
+                            style={customStyle}
+                            className={`min-w-0 overflow-y-auto rounded-lg border p-2.5 pr-10 font-mono text-[11px] space-y-1 cursor-text transition-colors ${
+                              customStyle ? '' : 'h-32'
+                            } ${
+                              terminalOutputTheme === 'dark'
+                                ? 'bg-black text-white'
+                                : 'bg-white text-black'
+                            } ${
+                              activeTerminalInstance.id === secondaryPaneInstance.id
+                                ? 'border-blue-500 ring-1 ring-blue-500/30'
+                                : 'border-neutral-300 dark:border-neutral-800'
+                            }`}
+                          >
                           {(() => {
                             const rawFilter = terminalLogFilter.trim();
                             const filterKeyword = rawFilter.toLowerCase();
@@ -9589,11 +9634,9 @@ export default function App() {
                                                   lineNumber: entry.lineNumber,
                                                 }
                                           );
-                                          navigator.clipboard
-                                            ?.writeText(
-                                              `[${secondaryPaneInstance.name}:${secondaryPaneInstance.activeSubTab}#L${entry.lineNumber}] ${plainLine}`
-                                            )
-                                            .catch(() => {});
+                                          void copyTextToClipboard(
+                                            `[${secondaryPaneInstance.name}:${secondaryPaneInstance.activeSubTab}#L${entry.lineNumber}] ${plainLine}`
+                                          );
                                         }}
                                         className={`w-8 pr-1.5 text-right select-none tabular-nums shrink-0 border-r cursor-pointer font-mono text-[10px] leading-relaxed ${
                                           isSelectedLine
@@ -9621,10 +9664,13 @@ export default function App() {
                               </>
                             );
                           })()}
+                          </div>
                         </div>
-                      );
+                        );
+                      }
 
-                      const renderHorizontalSecondaryHeader = () => (
+                      function renderHorizontalSecondaryHeader() {
+                        return (
                         <div className="flex items-center justify-between pb-1.5">
                           <div className="flex items-center gap-1.5">
                             {/* Dropdown 1: Split Terminal Instance Holder */}
@@ -9741,13 +9787,14 @@ export default function App() {
                             </div>
                           </div>
                         </div>
-                      );
+                        );
+                      }
 
                       if (effectiveSplitDirection === 'vertical') {
                         return (
                           <div
                             ref={splitContainerRef}
-                            className="relative flex items-stretch min-h-[130px] select-none"
+                            className="relative flex items-stretch min-h-[130px] select-none overflow-x-auto"
                             style={{ userSelect: isDraggingSplitter ? 'none' : 'auto' }}
                           >
                             <div
@@ -9823,9 +9870,9 @@ export default function App() {
 
                       if (effectiveSplitDirection === 'grid') {
                         return (
-                          <div className="grid grid-cols-2 gap-2">
-                            <div>{renderPrimaryPaneLog()}</div>
-                            <div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div className="min-w-0">{renderPrimaryPaneLog()}</div>
+                            <div className="min-w-0">
                               {renderHorizontalSecondaryHeader()}
                               {renderSecondaryPaneLog()}
                             </div>
@@ -10962,7 +11009,7 @@ export default function App() {
                     </button>
                   )}
                 </div>
-                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-md bg-[#f6f8fa] dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d]">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 p-1 rounded-md bg-[#f6f8fa] dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d]">
                   {(
                     [
                       { key: 'repository', label: 'Repository', icon: FolderGit2 },
@@ -10993,8 +11040,8 @@ export default function App() {
 
               {bugIssueType === 'repository' && (
                 <>
-                  <div className="grid grid-cols-3 gap-2">
-                    <div className="col-span-2 space-y-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div className="sm:col-span-2 space-y-1">
                       <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
                         Repository
                       </label>
@@ -11043,8 +11090,8 @@ export default function App() {
 
               {bugIssueType === 'app_endpoint' && (
                 <>
-                  <div className="grid grid-cols-3 gap-2">
-                    <div className="col-span-2 space-y-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div className="sm:col-span-2 space-y-1">
                       <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
                         Target App / Endpoint URL
                       </label>
@@ -11092,8 +11139,8 @@ export default function App() {
 
               {bugIssueType === 'security_audit' && (
                 <>
-                  <div className="grid grid-cols-3 gap-2">
-                    <div className="col-span-2 space-y-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div className="sm:col-span-2 space-y-1">
                       <label className="font-medium text-[#1f2328] dark:text-[#e6edf3]">
                         Target App / Service / Enclave
                       </label>

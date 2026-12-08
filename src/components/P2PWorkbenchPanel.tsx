@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { copyTextToClipboard } from '../utils/clipboard';
 import {
   Shield,
   Lock,
@@ -142,7 +143,7 @@ export const P2PWorkbenchPanel: React.FC<P2PWorkbenchPanelProps> = ({
 
   const handleCopyFingerprint = () => {
     if (!keyMaterial?.fingerprint) return;
-    navigator.clipboard.writeText(keyMaterial.fingerprint);
+    void copyTextToClipboard(keyMaterial.fingerprint);
     setCopiedFingerprint(true);
     setTimeout(() => setCopiedFingerprint(false), 2000);
   };
@@ -289,7 +290,7 @@ export const P2PWorkbenchPanel: React.FC<P2PWorkbenchPanelProps> = ({
 
       {/* Row 3: Sub-navigation for Chunked File Streaming, Terminal Log Streamer, and JSON Payload Inspector */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-neutral-200 dark:border-neutral-800">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => setActiveSubTab('files')}
@@ -376,7 +377,7 @@ export const P2PWorkbenchPanel: React.FC<P2PWorkbenchPanelProps> = ({
                     key={item.transferId}
                     className="p-2.5 rounded-lg border border-neutral-200 dark:border-neutral-800 flex flex-col gap-1.5 text-xs font-mono"
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 truncate">
                         <span
                           className={`px-1.5 py-0.5 rounded text-[10px] uppercase font-bold ${
@@ -429,7 +430,7 @@ export const P2PWorkbenchPanel: React.FC<P2PWorkbenchPanelProps> = ({
       {/* Sub-Tab 2: P2P Live Terminal Log Streamer */}
       {activeSubTab === 'stream' && (
         <div className="p-3 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-black space-y-2.5">
-          <form onSubmit={handleStreamSubmit} className="flex items-center gap-2">
+          <form onSubmit={handleStreamSubmit} className="flex flex-wrap sm:flex-nowrap items-center gap-2">
             <select
               value={streamLevel}
               onChange={(e) =>
@@ -446,7 +447,7 @@ export const P2PWorkbenchPanel: React.FC<P2PWorkbenchPanelProps> = ({
               value={streamInput}
               onChange={(e) => setStreamInput(e.target.value)}
               placeholder="Pipe live console/stdout log line across E2EE DataChannel..."
-              className="flex-1 px-2.5 py-1 text-xs font-mono rounded-lg border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-black dark:text-white focus:outline-none"
+              className="flex-1 min-w-0 w-full sm:w-auto px-2.5 py-1 text-xs font-mono rounded-lg border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-black dark:text-white focus:outline-none"
             />
             <button
               type="submit"
@@ -512,7 +513,7 @@ export const P2PWorkbenchPanel: React.FC<P2PWorkbenchPanelProps> = ({
                 value={jsonTitle}
                 onChange={(e) => setJsonTitle(e.target.value)}
                 placeholder="Payload title (e.g. state.snapshot)"
-                className="px-2.5 py-1 text-xs font-mono rounded-lg border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-black dark:text-white"
+                className="w-full sm:w-auto min-w-0 flex-1 px-2.5 py-1 text-xs font-mono rounded-lg border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-black dark:text-white"
               />
               <button
                 type="submit"
@@ -552,7 +553,7 @@ export const P2PWorkbenchPanel: React.FC<P2PWorkbenchPanelProps> = ({
                     key={item.id}
                     className="rounded-lg border border-neutral-200 dark:border-neutral-800 p-2 text-xs font-mono space-y-1"
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <button
                         type="button"
                         onClick={() =>

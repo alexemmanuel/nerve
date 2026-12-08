@@ -180,6 +180,7 @@ const ALL_NERVE_ECOSYSTEM_SCOPES: string[] = [
   'codespaces.split_terminal',
   'codespaces.macros',
   'codespaces.log_filter',
+  'codespaces.log_copy',
   'codespaces.log_download_txt',
   'codespaces.history',
   'codespaces.autoscroll',
@@ -900,7 +901,7 @@ app.get('/api/v1/engine/manifest', authenticateApiKey, (req, res) => {
       {
         engine: 'terminal_log_export',
         endpoint: '/api/v1/terminal/export-logs',
-        description: 'Export current terminal session (build or logs) output as ANSI-stripped raw text (.txt) for local review',
+        description: 'Copy or export current terminal session (build or logs) output as ANSI-stripped raw text (plainTextCopy & .txt download)',
       },
       {
         engine: 'firebase_firestore',
@@ -1021,6 +1022,10 @@ app.post('/api/v1/terminal/export-logs', authenticateApiKey, (req, res) => {
     numberedEntries.length > 0
       ? numberedEntries.map((e) => e.formattedLine).join('\n')
       : `# No log output recorded for ${safeName} (${safeSubTab})`;
+  const plainTextCopy =
+    numberedEntries.length > 0
+      ? numberedEntries.map((e) => e.text).join('\n')
+      : '';
 
   res.json({
     protocol: 'nerve.terminal.log_export.v1',
@@ -1034,6 +1039,8 @@ app.post('/api/v1/terminal/export-logs', authenticateApiKey, (req, res) => {
     numberedEntries,
     byteLength: Buffer.byteLength(rawTextContent, 'utf8'),
     rawText: rawTextContent,
+    plainTextCopy,
+    clipboardCopyReady: true,
     timestamp: new Date().toISOString(),
   });
 });
@@ -1684,6 +1691,18 @@ app.post('/api/v1/engine/call', authenticateApiKey, async (req, res) => {
       };
       break;
     }
+    case 'pull_request_diff':
+      result = {
+        protocol: 'nerve.pull_request_diff.v1',
+        ticketId: String(payload.ticketId || 'INC-709'),
+        repo: String(payload.repo || 'vitejs/vite'),
+        branch: String(payload.branch || 'main'),
+        filePath: String(payload.filePath || 'package.json'),
+        diffModes: ['unified', 'split'],
+        inlineReviewComments: true,
+        endpoint: '/api/v1/pull-requests/diff',
+      };
+      break;
     case 'p2p_datachannel':
       result = {
         hook: 'useP2PDataChannel',
@@ -1701,7 +1720,10 @@ app.post('/api/v1/engine/call', authenticateApiKey, async (req, res) => {
         subTab: payload.subTab || 'build',
         format: 'text/plain;charset=utf-8 (.txt)',
         ansiStripped: true,
+        clipboardCopyReady: true,
         downloadReady: true,
+        endpoint: '/api/v1/terminal/export-logs',
+        scopes: ['codespaces.log_copy', 'codespaces.log_download_txt'],
       };
       break;
     case 'firebase_firestore':

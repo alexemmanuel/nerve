@@ -451,11 +451,11 @@ export function analyzePatchDiff(rawDiff: string, filename: string) {
   {
     id: 'firebase-terminal-export-sdk',
     platformName: 'Firebase & Log Export SDK',
-    category: 'GitHub OAuth, Firestore Peer Lifecycle & Log Triage',
-    targetUseCase: 'Triggers GitHub OAuth sign-in via githubProvider, syncs/deletes peers in Firestore, and exports line-numbered session logs (.txt)',
+    category: 'GitHub OAuth, Firestore Peer Lifecycle & Log Copy / Export',
+    targetUseCase: 'Triggers GitHub OAuth sign-in via githubProvider, syncs/deletes peers in Firestore, copies ANSI-stripped terminal logs (plainTextCopy), and exports line-numbered session logs (.txt)',
     protocolEndpoint: 'POST /api/v1/auth/github-oauth · POST /api/v1/firebase/sync-status · POST /api/v1/peers/manage · POST /api/v1/terminal/export-logs',
     language: 'TypeScript',
-    architectureNotes: 'Uses signInWithPopup(auth, githubProvider) with read:user scope, syncs Firestore (users_public & github_peers), and exports line-numbered logs.',
+    architectureNotes: 'Uses signInWithPopup(auth, githubProvider) with read:user scope, syncs Firestore (users_public & github_peers), and returns both plainTextCopy (for clipboard) and .txt download payloads.',
     codeSnippet: `import { auth, githubProvider, signInWithPopup, db, syncAuthenticatedUserAndPeers, deleteGitHubPeerFromFirestore } from "./firebase";
 
 export async function signInWithGitHubAndManageSession(apiKey: string, instanceName: string, logs: string[], peerToRemove?: string) {
@@ -470,7 +470,7 @@ export async function signInWithGitHubAndManageSession(apiKey: string, instanceN
     body: JSON.stringify({ instanceName, subTab: "build", logs }),
   });
   const data = await res.json();
-  return { user: credential.user, peers, filename: data.filename, errorLineNumbers: data.errorLineNumbers, firestoreDb: db.app.options.projectId };
+  return { user: credential.user, peers, filename: data.filename, plainTextCopy: data.plainTextCopy, errorLineNumbers: data.errorLineNumbers, firestoreDb: db.app.options.projectId };
 }`,
   },
   {

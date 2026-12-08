@@ -250,10 +250,12 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     if (!file.type.startsWith('image/')) {
+      e.target.value = '';
       setStatusNotice({ type: 'error', text: 'Please select an image file (PNG, JPG, WebP).' });
       return;
     }
     if (file.size > 8 * 1024 * 1024) {
+      e.target.value = '';
       setStatusNotice({ type: 'error', text: 'Image must be smaller than 8 MB.' });
       return;
     }
@@ -675,7 +677,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               </div>
 
               {email && (
-                <div className="pt-1 text-[11px] text-[#656d76] dark:text-[#8b949e] flex items-center justify-between border-t border-[#d0d7de] dark:border-[#30363d]">
+                <div className="pt-1 text-[11px] text-[#656d76] dark:text-[#8b949e] flex flex-wrap items-center justify-between gap-2 border-t border-[#d0d7de] dark:border-[#30363d]">
                   <span>Signed in email</span>
                   <span className="font-mono text-[#1f2328] dark:text-[#e6edf3] truncate max-w-[220px]">
                     {email}
