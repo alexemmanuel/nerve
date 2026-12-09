@@ -15,7 +15,13 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { ENGINE_SDK_SPECS } from '../data/mockWorkspaceData';
-import { maskSecretKey, isKeySealed, sealKeyAfterUse } from '../utils/securityEncoding';
+import {
+  DEFAULT_LIVE_API_KEY,
+  DEFAULT_TEST_API_KEY,
+  maskSecretKey,
+  isKeySealed,
+  sealKeyAfterUse,
+} from '../utils/securityEncoding';
 import { copyTextToClipboard } from '../utils/clipboard';
 
 interface EndpointSpec {
@@ -68,7 +74,7 @@ const API_ENDPOINTS: EndpointSpec[] = [
     path: '/api/v1/codespaces/execute',
     summary: 'Run test suites, git operations, and live security/network probes (curl, Invoke-WebRequest, Python urllib, ssl check, ping, jwt decode) with real external headers and TLS metadata.',
     defaultBody: {
-      command: 'curl -i -A "anchor-test-client/1.0" https://eos.stegverse.org/anchor/test',
+      command: 'curl -i https://api.example.com/health',
       repo: 'vitejs/vite',
       branch: 'main',
       patchApplied: true,
@@ -95,15 +101,15 @@ const API_ENDPOINTS: EndpointSpec[] = [
     defaultBody: {
       reporterHandle: 'primary-developer',
       issueType: 'app_endpoint',
-      targetUrl: 'https://eos.stegverse.org/anchor/test',
+      targetUrl: 'https://api.example.com/health',
       httpMethod: 'GET',
       severity: 'Medium',
-      verificationCommand: 'curl -i -A "anchor-test-client/1.0" https://eos.stegverse.org/anchor/test',
-      targetRepo: 'eos.stegverse.org',
+      verificationCommand: 'curl -i https://api.example.com/health',
+      targetRepo: 'api.example.com',
       branch: 'main',
-      filePath: '/anchor/test',
+      filePath: '/health',
       lineNumber: 1,
-      summary: 'Anchor endpoint audit: verify live headers and HTML payload parity',
+      summary: 'Endpoint audit: verify live headers and response payload parity',
       clientPlatform: 'Nerve Web Client',
     },
   },
@@ -126,13 +132,13 @@ const API_ENDPOINTS: EndpointSpec[] = [
     summary: 'Analyze CI or security probe failure logs via Gemini or deterministic line analysis before human review.',
     defaultBody: {
       ticketId: 'INC-709',
-      repo: 'eos.stegverse.org',
+      repo: 'api.example.com',
       branch: 'main',
-      targetUrl: 'https://eos.stegverse.org/anchor/test',
-      filePath: '/anchor/test',
+      targetUrl: 'https://api.example.com/health',
+      filePath: '/health',
       lineNumber: 1,
       failureLogs: [
-        'Missing Content-Security-Policy header on https://eos.stegverse.org/anchor/test',
+        'Missing Content-Security-Policy header on https://api.example.com/health',
         'Process completed with exit code 1.',
       ],
     },
@@ -321,7 +327,7 @@ const API_ENDPOINTS: EndpointSpec[] = [
     label: '23. Engine Manifest & Capabilities',
     method: 'GET',
     path: '/api/v1/engine/manifest',
-    summary: 'Inspect all registered Nerve v1.8.0 engine modules, endpoints, and supported git remotes.',
+    summary: 'Inspect all registered Nerve v2.0.0 engine modules, endpoints, and supported git remotes.',
     defaultBody: {},
   },
   {
@@ -329,7 +335,7 @@ const API_ENDPOINTS: EndpointSpec[] = [
     label: '24. Runtime & Live Gemini Probe',
     method: 'GET',
     path: '/api/v1/health?probe=gemini',
-    summary: 'Verify Vercel serverless runtime, v1.8.0 status, and live Gemini AQ./AIza connectivity.',
+    summary: 'Verify Vercel serverless runtime, v2.0.0 status, and live Gemini AQ./AIza connectivity.',
     defaultBody: {},
   },
   {
@@ -371,7 +377,7 @@ const API_ENDPOINTS: EndpointSpec[] = [
     summary: 'Search past chat messages across text, senders, deep links, /bug tickets, and Nerve Shark patches.',
     defaultBody: {
       channelId: 'developer-b',
-      query: 'anchor',
+      query: 'health',
       messages: [
         {
           id: 'msg_01',
@@ -379,7 +385,7 @@ const API_ENDPOINTS: EndpointSpec[] = [
           senderName: 'Developer B',
           senderRole: 'peer',
           timestamp: '10:12 AM',
-          text: 'Verified https://eos.stegverse.org/anchor/test headers and vitejs/vite#main/package.json:L1.',
+          text: 'Verified https://api.example.com/health headers and vitejs/vite#main/package.json:L1.',
         },
       ],
     },
@@ -452,6 +458,60 @@ const API_ENDPOINTS: EndpointSpec[] = [
       action: 'follow',
     },
   },
+  {
+    id: 'keys_list',
+    label: '35. Live/Test Key Attributes',
+    method: 'GET',
+    path: '/api/v1/keys/list',
+    summary: 'Inspect provisioned Live and Test API keys, rate limits, sealing status, and ecosystem scopes.',
+    defaultBody: {},
+  },
+  {
+    id: 'output_analyzer_call',
+    label: '36. Output Analyzer Engine',
+    path: '/api/v1/engine/call',
+    summary: 'Infer execution tag (Fetch, Test, Build, Debug, Anchor, Audit, Run), verdict, and line diagnostics.',
+    defaultBody: {
+      engine: 'output_analyzer',
+      action: 'execute',
+      payload: {
+        command: 'curl -i https://api.example.com/health',
+        exitCode: 0,
+      },
+    },
+  },
+  {
+    id: 'display_board_call',
+    label: '37. Display Board & Inlet Chambers',
+    path: '/api/v1/engine/call',
+    summary: 'Verify Display Board accordion run collapse, silent inlet chambers, icon-only Full Display/Copy/Download, br split/restore, and Rotate.',
+    defaultBody: {
+      engine: 'display_board',
+      action: 'execute',
+      payload: {
+        mode: 'split',
+        rotateSwap: false,
+        accordionCollapse: true,
+        silentInletChambers: true,
+        fullDisplayToggle: true,
+        restorePreSplitOnCollapse: true,
+      },
+    },
+  },
+  {
+    id: 'integration_sync_call',
+    label: '38. Integration Terminal Sync',
+    path: '/api/v1/engine/call',
+    summary: 'Synchronize Integration endpoint probes and Live/Test API key runs with the Codespace Terminal and Display Board.',
+    defaultBody: {
+      engine: 'integration_sync',
+      action: 'execute',
+      payload: {
+        syncTerminal: true,
+        environment: 'live',
+      },
+    },
+  },
 ];
 
 interface ApiStudioViewProps {
@@ -466,9 +526,8 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
   isDark = true,
 }) => {
   const [mode, setMode] = useState<'tester' | 'keys' | 'sdks'>('keys');
-  const [apiKey, setApiKey] = useState<string>(
-    externalApiKey || 'nrve_live_9a4f21b77c3e410a8809e6c1e95f1234'
-  );
+  const [keyEnvironment, setKeyEnvironment] = useState<'live' | 'test'>('live');
+  const [apiKey, setApiKey] = useState<string>(externalApiKey || DEFAULT_LIVE_API_KEY);
   const [keyOrgName, setKeyOrgName] = useState<string>('My Production Ecosystem');
 
   useEffect(() => {
@@ -476,11 +535,21 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
       setApiKey(externalApiKey);
     }
   }, [externalApiKey]);
-  const [generatedKeys, setGeneratedKeys] = useState<Array<{ keyId: string; name: string; apiKey: string; createdAt: string }>>([
+  const [generatedKeys, setGeneratedKeys] = useState<
+    Array<{ keyId: string; name: string; environment: 'live' | 'test'; apiKey: string; createdAt: string }>
+  >([
     {
       keyId: 'key_live_default_01',
-      name: 'Default Production Key',
-      apiKey: 'nrve_live_9a4f21b77c3e410a8809e6c1e95f1234',
+      name: 'Default Live Production Key',
+      environment: 'live',
+      apiKey: DEFAULT_LIVE_API_KEY,
+      createdAt: 'Active',
+    },
+    {
+      keyId: 'key_test_default_01',
+      name: 'Default Test Sandbox Key',
+      environment: 'test',
+      apiKey: DEFAULT_TEST_API_KEY,
       createdAt: 'Active',
     },
   ]);
@@ -509,10 +578,14 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
     try {
       const res = await fetch('/api/v1/keys/create', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
         body: JSON.stringify({
-          name: keyOrgName || 'Production Engine Key',
+          name: keyOrgName || (keyEnvironment === 'test' ? 'Test Sandbox Key' : 'Production Engine Key'),
           ownerOrg: 'Third-Party Deployer',
+          environment: keyEnvironment,
           scopes: ['*'],
         }),
       });
@@ -526,6 +599,7 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
           {
             keyId: data.keyId,
             name: data.name,
+            environment: data.environment === 'test' ? 'test' : 'live',
             apiKey: data.apiKey,
             createdAt: 'Just now',
           },
@@ -581,7 +655,10 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
       setKeySealed(true);
       fetch('/api/v1/keys/seal', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${text || apiKey}`,
+        },
         body: JSON.stringify({ apiKey: text, targetApp: keyOrgName || 'External Integration' }),
       }).catch(() => {});
       setTimeout(() => setCopiedKey(false), 2000);
@@ -598,7 +675,7 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-mono font-bold px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300">
-              NERVE PROTOCOL ENGINE v1.8.0
+              NERVE PROTOCOL ENGINE v2.0.0
             </span>
             <span className="text-xs text-slate-500 font-mono">Universal Ecosystem Architecture</span>
           </div>
@@ -661,6 +738,38 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
               </div>
 
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto min-w-0">
+                <div className="inline-flex rounded-lg border border-slate-300 dark:border-slate-700 overflow-hidden shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setKeyEnvironment('live');
+                      const liveMatch = generatedKeys.find((k) => k.environment === 'live');
+                      if (liveMatch) setApiKey(liveMatch.apiKey);
+                    }}
+                    className={`px-2.5 py-1.5 text-xs font-mono font-semibold cursor-pointer ${
+                      keyEnvironment === 'live'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    Live
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setKeyEnvironment('test');
+                      const testMatch = generatedKeys.find((k) => k.environment === 'test');
+                      if (testMatch) setApiKey(testMatch.apiKey);
+                    }}
+                    className={`px-2.5 py-1.5 text-xs font-mono font-semibold cursor-pointer ${
+                      keyEnvironment === 'test'
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    Test
+                  </button>
+                </div>
                 <input
                   type="text"
                   value={keyOrgName}
@@ -674,7 +783,7 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
                   className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer shadow-sm"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  <span>{isGeneratingKey ? 'Generating...' : 'Issue New Key'}</span>
+                  <span>{isGeneratingKey ? 'Generating...' : `Issue ${keyEnvironment === 'test' ? 'Test' : 'Live'} Key`}</span>
                 </button>
               </div>
             </div>

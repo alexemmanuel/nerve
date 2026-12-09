@@ -280,9 +280,9 @@ export function renderSyntaxHighlightedLine(
       (token.startsWith("'") && token.endsWith("'")) ||
       (token.startsWith('`') && token.endsWith('`'))
     ) {
-      // In JSON, check if this string is a property key (followed by ':')
-      const nextNonSpace = tokens.slice(idx + 1).find((t) => !/^\s+$/.test(t));
-      if (langId === 'json' && nextNonSpace?.startsWith(':')) {
+      // In JSON, check if string is followed by colon
+      const nextStr = tokens[idx + 1] || '';
+      if (langId === 'json' && nextStr.trim().startsWith(':')) {
         return (
           <span key={idx} className="text-sky-700 dark:text-sky-400 font-semibold">
             {token}

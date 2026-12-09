@@ -58,6 +58,11 @@ import {
   Copy,
   ExternalLink,
   Star,
+  MoreHorizontal,
+  Columns2,
+  ArrowLeftRight,
+  Maximize2,
+  Minimize2,
   User as UserIcon,
 } from 'lucide-react';
 import {
@@ -81,6 +86,7 @@ import { LegalDocumentView } from './components/LegalDocumentView';
 import { ConnectedEmailUsersModal } from './components/ConnectedEmailUsersModal';
 import { UserProfileModal } from './components/UserProfileModal';
 import { EditableCodeBlock, MessageContentWithEditableCode } from './components/EditableCodeBlock';
+import { ChamberedWorkflowViewport } from './components/ChamberedWorkflowViewport';
 import { useP2PEngine, SignalingTransportMode } from './hooks/useP2PEngine';
 import {
   getOfflineQueue,
@@ -98,6 +104,15 @@ import {
   AnsiColorSchemeId,
 } from './utils/ansiParser';
 import { evaluateClientTerminalCommand } from './utils/terminalEvaluator';
+import {
+  analyzeTerminalExecutionOutput,
+  TerminalExecutionAnalysis,
+  TerminalContinuousRun,
+  isRepoFocusedTerminalCommand,
+  formatTerminalAnalysisAsText,
+  isGenuineTerminalErrorLine,
+  isLikelyHtmlPayloadBlock,
+} from './utils/terminalOutputAnalyzer';
 import { useWorkspacePersistence } from './hooks/useWorkspacePersistence';
 import { setEnvEncodedStorage, getEnvEncodedStorage } from './utils/securityEncoding';
 import { copyTextToClipboard } from './utils/clipboard';
@@ -194,6 +209,8 @@ export interface TerminalSessionTab {
   logs: string[];
   input: string;
   isRunning: boolean;
+  lastExitCode?: number | null;
+  lastCommand?: string;
 }
 
 export interface TerminalTask {
@@ -271,6 +288,8 @@ function createTerminalSubTabs(initialLogs?: string[]): Record<TerminalSubTabKey
       logs: cleanedInitial,
       input: '',
       isRunning: false,
+      lastExitCode: null,
+      lastCommand: undefined,
     },
     logs: {
       id: 'logs',
@@ -278,8 +297,37 @@ function createTerminalSubTabs(initialLogs?: string[]): Record<TerminalSubTabKey
       logs: [],
       input: '',
       isRunning: false,
+      lastExitCode: null,
+      lastCommand: undefined,
     },
   };
+}
+
+function isHtmlTagOnlyLine(line: string): boolean {
+  return (
+    /^<\/?(?:!doctype|html|head|body|meta|link|title|script|style|div|span|p|section|main|header|footer|ul|ol|li|pre|code|h[1-6]|br|hr)\b[^>]*>?$/i.test(
+      line
+    ) ||
+    /^<\/[a-z][a-z0-9]*>$/i.test(line)
+  );
+}
+
+function classifyTerminalCommandRoute(cmd: string): TerminalSubTabKey {
+  const parts = cmd
+    .split('&&')
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+
+  for (const part of parts) {
+    if (
+      /^(npm\s+(test|run\s+(build|test|lint|typecheck))|pnpm\s+(test|build|run\s+(build|test|lint))|yarn\s+(test|build)|vitest\b|jest\b|tsc\b|gh\s+run\b|ci\s+status\b)/i.test(
+        part
+      )
+    ) {
+      return 'build';
+    }
+  }
+  return 'logs';
 }
 
 function deriveBuildSubTabSummary(buildSession: TerminalSessionTab): {
@@ -295,15 +343,18 @@ function deriveBuildSubTabSummary(buildSession: TerminalSessionTab): {
     };
   }
 
-  const flatLines = buildSession.logs
+  const allRawLines = buildSession.logs
     .flatMap((block) => (typeof block === 'string' ? block : String(block || '')).split('\n'))
     .map((line) => line.replace(/\x1b\[[0-9;]*m/g, '').trim())
-    .filter(
-      (line) =>
-        line.length > 0 &&
-        !line.startsWith('codespace@') &&
-        !line.startsWith('PS C:\\')
-    );
+    .filter(Boolean);
+
+  const promptLine = [...allRawLines]
+    .reverse()
+    .find((line) => line.startsWith('codespace@') || line.startsWith('PS C:\\'));
+
+  const flatLines = allRawLines.filter(
+    (line) => !line.startsWith('codespace@') && !line.startsWith('PS C:\\')
+  );
 
   if (flatLines.length === 0) {
     return {
@@ -315,26 +366,93 @@ function deriveBuildSubTabSummary(buildSession: TerminalSessionTab): {
 
   const latestBlockRaw = buildSession.logs[buildSession.logs.length - 1] || '';
   const latestBlockClean = latestBlockRaw.replace(/\x1b\[[0-9;]*m/g, '');
-  const lastLine = flatLines[flatLines.length - 1];
+  const meaningfulLines = flatLines.filter((line) => !isHtmlTagOnlyLine(line));
+  const rawLastLine = flatLines[flatLines.length - 1];
+  const looksLikeHtmlResponse =
+    /<!doctype\s+html|<html[\s>]|<\/html>|<p\s+class=|<\/script>/i.test(latestBlockClean);
 
-  const hasFailure =
-    /\b(FAIL|FAILED|ERR!|Error:|Exception|Command failed|exit code [1-9])\b/i.test(
-      latestBlockClean
-    ) || latestBlockRaw.includes('\x1b[31m');
+  const inferredCommand =
+    buildSession.lastCommand ||
+    (promptLine ? promptLine.replace(/^codespace@[^:]+:\$\s*|^PS C:\\[^>]+>\s*/i, '').trim() : '');
 
-  if (hasFailure) {
+  const summaryDetail =
+    meaningfulLines.length > 0
+      ? meaningfulLines[meaningfulLines.length - 1]
+      : looksLikeHtmlResponse
+      ? inferredCommand
+        ? `${inferredCommand} (HTML response received)`
+        : 'HTML response received'
+      : rawLastLine;
+
+  if (typeof buildSession.lastExitCode === 'number') {
+    if (buildSession.lastExitCode !== 0) {
+      const errorDetail =
+        looksLikeHtmlResponse && inferredCommand
+          ? `${inferredCommand} failed (exit ${buildSession.lastExitCode})`
+          : summaryDetail;
+      return {
+        status: 'Failing',
+        label: 'FAILURE',
+        detail: errorDetail,
+      };
+    }
+    const passDetail =
+      looksLikeHtmlResponse && inferredCommand
+        ? `${inferredCommand} completed (200 / exit 0)`
+        : summaryDetail;
+    return {
+      status: 'Passing',
+      label: 'SUCCESS',
+      detail: passDetail,
+    };
+  }
+
+  // Fallback for legacy persisted logs without explicit lastExitCode:
+  // never treat arbitrary words inside fetched HTML documents as build failures.
+  const hasExplicitFailure = looksLikeHtmlResponse
+    ? /^(curl:|Invoke-WebRequest\s*:|urllib\.error\.|Error:\s+Live execution backend|HTTP\/[0-9.]+\s+[45]\d\d\b)/im.test(
+        latestBlockClean
+      ) || latestBlockRaw.includes('\x1b[31m')
+    : /\b(FAIL|FAILED|ERR!|Error:|Exception|Command failed|exit code [1-9])\b/i.test(
+        latestBlockClean
+      ) || latestBlockRaw.includes('\x1b[31m');
+
+  if (hasExplicitFailure) {
     return {
       status: 'Failing',
       label: 'FAILURE',
-      detail: lastLine,
+      detail: looksLikeHtmlResponse
+        ? inferredCommand
+          ? `${inferredCommand} returned an error`
+          : 'Request returned an error'
+        : summaryDetail,
     };
   }
 
   return {
     status: 'Passing',
     label: 'SUCCESS',
-    detail: lastLine,
+    detail: looksLikeHtmlResponse
+      ? inferredCommand
+        ? `${inferredCommand} completed`
+        : 'Response received'
+      : summaryDetail,
   };
+}
+
+function deriveTerminalInstanceSummary(inst: TerminalWorkspaceInstance): {
+  status: 'Running' | 'Passing' | 'Failing' | 'Idle';
+  label: string;
+  detail: string;
+} {
+  const activeSession = inst.subTabs[inst.activeSubTab];
+  const activeSummary = deriveBuildSubTabSummary(activeSession);
+  if (activeSummary.status !== 'Idle') {
+    return activeSummary;
+  }
+  const fallbackSession =
+    inst.activeSubTab === 'build' ? inst.subTabs.logs : inst.subTabs.build;
+  return deriveBuildSubTabSummary(fallbackSession);
 }
 
 export interface FileExplorerTreeNode {
@@ -909,6 +1027,18 @@ export default function App() {
   const githubSearchInputRef = useRef<HTMLInputElement | null>(null);
   const githubSearchContainerRef = useRef<HTMLDivElement | null>(null);
   const [sharedFileFeedback, setSharedFileFeedback] = useState<boolean>(false);
+  const [terminalExecutionAnalysis, setTerminalExecutionAnalysis] =
+    useState<TerminalExecutionAnalysis | null>(null);
+  const [executionContinuousRuns, setExecutionContinuousRuns] = useState<
+    TerminalContinuousRun[]
+  >([]);
+  const [repoContinuousRuns, setRepoContinuousRuns] = useState<TerminalContinuousRun[]>([]);
+  const [displayBoardMode, setDisplayBoardMode] = useState<'repo' | 'test' | 'split'>('repo');
+  const [preSplitDisplayMode, setPreSplitDisplayMode] = useState<'repo' | 'test'>('repo');
+  const [isDisplayBoardSwapped, setIsDisplayBoardSwapped] = useState<boolean>(false);
+  const [isDisplayBoardExpandedAll, setIsDisplayBoardExpandedAll] = useState<boolean>(false);
+  const [activeExecRunId, setActiveExecRunId] = useState<string | null>(null);
+  const [activeRepoRunId, setActiveRepoRunId] = useState<string | null>(null);
 
   const {
     activeRepoKey,
@@ -975,12 +1105,15 @@ export default function App() {
     downKb: 0,
   });
 
-  // Dropdown states for selecting Build / Logs and Existing Terminals (+ and Split Terminal Holders)
+  // Dropdown states for selecting Build / Logs, Existing Terminals, Split Layout & Overflow Tools
   const [showSubTabDropdown, setShowSubTabDropdown] = useState<boolean>(false);
   const [showSecondarySubTabDropdown, setShowSecondarySubTabDropdown] = useState<boolean>(false);
   const [showPrimaryInstanceDropdown, setShowPrimaryInstanceDropdown] = useState<boolean>(false);
   const [showSecondaryInstanceDropdown, setShowSecondaryInstanceDropdown] = useState<boolean>(false);
   const [showTerminalsDropdown, setShowTerminalsDropdown] = useState<boolean>(false);
+  const [showTerminalOverflowMenu, setShowTerminalOverflowMenu] = useState<boolean>(false);
+  const [showSplitLayoutMenu, setShowSplitLayoutMenu] = useState<boolean>(false);
+  const [showTerminalToolsMenu, setShowTerminalToolsMenu] = useState<boolean>(false);
 
   // Terminal Settings Menu (Macros + Appearance ANSI Color Schemes + Independent Terminal Output Theme)
   const [showTerminalSettings, setShowTerminalSettings] = useState<boolean>(false);
@@ -1289,19 +1422,186 @@ export default function App() {
   // Clear Terminal: completely deletes both 'build' and 'logs' output on the active terminal
   const handleClearActiveTerminal = (targetInstanceId?: string) => {
     const resolvedId = targetInstanceId || activeTerminalInstance.id;
+    setTerminalExecutionAnalysis(null);
+    setExecutionContinuousRuns([]);
+    setRepoContinuousRuns([]);
+    setActiveExecRunId(null);
+    setActiveRepoRunId(null);
+    setIsDisplayBoardSwapped(false);
+    setIsDisplayBoardExpandedAll(false);
+    setPreSplitDisplayMode('repo');
+    setDisplayBoardMode('repo');
     setTerminalInstances((prev) =>
       prev.map((inst) =>
         inst.id === resolvedId
           ? {
               ...inst,
+              status: 'idle',
               subTabs: {
-                build: { ...inst.subTabs.build, logs: [], input: '' },
-                logs: { ...inst.subTabs.logs, logs: [], input: '' },
+                build: {
+                  ...inst.subTabs.build,
+                  logs: [],
+                  input: '',
+                  lastExitCode: null,
+                  lastCommand: undefined,
+                },
+                logs: {
+                  ...inst.subTabs.logs,
+                  logs: [],
+                  input: '',
+                  lastExitCode: null,
+                  lastCommand: undefined,
+                },
               },
             }
           : inst
       )
     );
+  };
+
+  const [copiedDisplayBoard, setCopiedDisplayBoard] = useState(false);
+
+  const buildRepoWorkflowExportText = () => {
+    const parts: string[] = [];
+    if (repoContinuousRuns.length > 0) {
+      parts.push(
+        repoContinuousRuns
+          .map(
+            (run) =>
+              `[${run.executedAt}] $ ${run.command}\n${formatTerminalAnalysisAsText(run.analysis)}`
+          )
+          .join('\n\n---\n\n')
+      );
+    }
+    if (activeFile) {
+      parts.push(`// ${activeRepo?.repo || 'repo'}/${activeFile.path}\n${activeFile.lines.join('\n')}`);
+    }
+    return parts.join('\n\n===\n\n');
+  };
+
+  const buildExecutionWorkflowExportText = () => {
+    if (!terminalExecutionAnalysis) return '';
+    if (executionContinuousRuns.length > 1) {
+      return executionContinuousRuns
+        .map(
+          (run) =>
+            `[${run.executedAt}] $ ${run.command}\n${formatTerminalAnalysisAsText(run.analysis)}`
+        )
+        .join('\n\n---\n\n');
+    }
+    return formatTerminalAnalysisAsText(terminalExecutionAnalysis);
+  };
+
+  const handleCopyDisplayBoard = () => {
+    if (displayBoardMode === 'split' && activeRepo && terminalExecutionAnalysis) {
+      const repoSection = `=== REPOS WORKFLOW (${activeRepo.repo}) ===\n${buildRepoWorkflowExportText()}`;
+      const execSection = `=== ${terminalExecutionAnalysis.tag.toUpperCase()} WORKFLOW ===\n${buildExecutionWorkflowExportText()}`;
+      const combined = isDisplayBoardSwapped
+        ? `${execSection}\n\n${repoSection}`
+        : `${repoSection}\n\n${execSection}`;
+      void copyTextToClipboard(combined);
+    } else if (displayBoardMode === 'test' && terminalExecutionAnalysis) {
+      void copyTextToClipboard(buildExecutionWorkflowExportText());
+    } else if (activeFile || repoContinuousRuns.length > 0) {
+      void copyTextToClipboard(buildRepoWorkflowExportText());
+    }
+    setCopiedDisplayBoard(true);
+    setTimeout(() => setCopiedDisplayBoard(false), 2000);
+  };
+
+  const handleDownloadDisplayBoard = () => {
+    if (displayBoardMode === 'split' && activeRepo && terminalExecutionAnalysis) {
+      const repoSection = `=== REPOS WORKFLOW (${activeRepo.repo}) ===\n${buildRepoWorkflowExportText()}`;
+      const execSection = `=== ${terminalExecutionAnalysis.tag.toUpperCase()} WORKFLOW ===\n${buildExecutionWorkflowExportText()}`;
+      const text = isDisplayBoardSwapped
+        ? `${execSection}\n\n${repoSection}`
+        : `${repoSection}\n\n${execSection}`;
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `split-${(activeRepo.repo.split('/')[1] || 'repo').toLowerCase()}-${terminalExecutionAnalysis.tag.toLowerCase()}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } else if (displayBoardMode === 'test' && terminalExecutionAnalysis) {
+      const text = buildExecutionWorkflowExportText();
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${terminalExecutionAnalysis.tag.toLowerCase()}-analysis.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } else if (activeFile && activeRepo) {
+      const blob = new Blob([buildRepoWorkflowExportText()], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = activeFile.path.split('/').pop() || 'file.txt';
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+  };
+
+  const handleSyncIntegrationExecution = (
+    command: string,
+    output: string,
+    exitCode: number,
+    telemetry?: { cpuPercent: number; memoryMb: number } | null
+  ) => {
+    const cleanCmd = command.trim() || 'integration-probe';
+    const targetSubKey = classifyTerminalCommandRoute(cleanCmd);
+    const targetInstId = activeTerminalInstance.id;
+    const commandHeaderLine = `\x1b[32mcodespace@${activeRepo?.repo || 'workspace'}:$\x1b[0m ${cleanCmd}`;
+
+    if (telemetry) {
+      setCodespaceResourceMetrics({
+        cpuPercent: telemetry.cpuPercent,
+        memoryMb: telemetry.memoryMb,
+      });
+    }
+
+    setTerminalInstances((prev) =>
+      prev.map((inst) =>
+        inst.id === targetInstId
+          ? {
+              ...inst,
+              activeSubTab: targetSubKey,
+              status: exitCode === 0 ? 'success' : 'error',
+              subTabs: {
+                ...inst.subTabs,
+                [targetSubKey]: {
+                  ...inst.subTabs[targetSubKey],
+                  isRunning: false,
+                  logs: [...inst.subTabs[targetSubKey].logs, commandHeaderLine, output],
+                  lastExitCode: exitCode,
+                  lastCommand: cleanCmd,
+                },
+              },
+            }
+          : inst
+      )
+    );
+
+    const analysis = analyzeTerminalExecutionOutput(cleanCmd, output, exitCode);
+    const runEntry: TerminalContinuousRun = {
+      id: `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      command: cleanCmd,
+      executedAt: new Date().toLocaleTimeString(),
+      exitCode,
+      analysis,
+    };
+
+    if (displayBoardMode === 'split' && activeRepo && isRepoFocusedTerminalCommand(cleanCmd, activeRepo.repo)) {
+      setRepoContinuousRuns((prev) => [...prev, runEntry].slice(-12));
+      setActiveRepoRunId(runEntry.id);
+      setDisplayBoardMode('split');
+    } else {
+      setTerminalExecutionAnalysis(analysis);
+      setExecutionContinuousRuns((prev) => [...prev, runEntry].slice(-12));
+      setActiveExecRunId(runEntry.id);
+      setDisplayBoardMode((prev) => (prev === 'split' && activeRepo ? 'split' : 'test'));
+    }
   };
 
   // Download Terminal Logs: exports the current session's log output as a raw text file (.txt) for local review
@@ -2809,6 +3109,11 @@ export default function App() {
     setActiveRepoKey(repoKey);
     setActiveFilePath(filePath);
     setHighlightedLine(1);
+    setRepoContinuousRuns([]);
+    setActiveRepoRunId(null);
+    setDisplayBoardMode((prev) =>
+      prev === 'split' && terminalExecutionAnalysis ? 'split' : 'repo'
+    );
     setBugRepo(repoKey);
     setBugBranch(branch);
     setBugFile(filePath);
@@ -2858,6 +3163,13 @@ export default function App() {
       setActiveFilePath(nextFile);
       setHighlightedLine(1);
       setPatchApplied(false);
+      if (!nextRepoKey) {
+        setRepoContinuousRuns([]);
+        setActiveRepoRunId(null);
+        setIsDisplayBoardSwapped(false);
+        setPreSplitDisplayMode(terminalExecutionAnalysis ? 'test' : 'repo');
+        setDisplayBoardMode(terminalExecutionAnalysis ? 'test' : 'repo');
+      }
     }
   };
 
@@ -2867,6 +3179,9 @@ export default function App() {
     setActiveFilePath(filePath);
     setHighlightedLine(line);
     setPatchApplied(false);
+    setDisplayBoardMode((prev) =>
+      prev === 'split' && terminalExecutionAnalysis ? 'split' : 'repo'
+    );
 
     const repoObj = repositories[repoKey];
     const fileMeta = repoObj?.files[filePath];
@@ -3227,9 +3542,13 @@ export default function App() {
     };
 
     try {
+      const currentAuthKey = keyEnvironment === 'test' ? testApiKey : liveApiKey;
       const res = await fetch('/api/v1/keys/create', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${currentAuthKey}`,
+        },
         body: JSON.stringify({
           name: orgName || 'Production Engine Key',
           ownerOrg: 'Third-Party Partner',
@@ -4578,10 +4897,18 @@ export default function App() {
       terminalInstances.find((t) => t.id === explicitInstanceId) ||
       activeTerminalInstance;
     const targetInstId = targetInst.id;
-    const targetSubKey = explicitSubTabKey || targetInst.activeSubTab;
+    const autoSubKey = classifyTerminalCommandRoute(cleanCmd);
+    const targetSubKey = explicitSubTabKey || autoSubKey;
 
-    // Automatically focus the terminal instance (primary or secondary) where the command is executed
+    // Automatically focus the terminal instance (primary or secondary) and auto-route to Build or Logs
     setActiveTerminalInstanceId(targetInstId);
+    if (!explicitSubTabKey && targetInst.activeSubTab !== targetSubKey) {
+      setTerminalInstances((prev) =>
+        prev.map((inst) =>
+          inst.id === targetInstId ? { ...inst, activeSubTab: targetSubKey } : inst
+        )
+      );
+    }
 
     // Keep log auto-scroll locked to bottom when executing a command
     isTerminalAtBottomRef.current = true;
@@ -4629,6 +4956,15 @@ export default function App() {
     const cmdArg = cleanCmd.slice(cmdTokens[0].length).trim();
 
     if (primaryCmd === 'clear' || primaryCmd === 'cls') {
+      setTerminalExecutionAnalysis(null);
+      setExecutionContinuousRuns([]);
+      setRepoContinuousRuns([]);
+      setActiveExecRunId(null);
+      setActiveRepoRunId(null);
+      setIsDisplayBoardSwapped(false);
+      setIsDisplayBoardExpandedAll(false);
+      setPreSplitDisplayMode('repo');
+      setDisplayBoardMode('repo');
       setTerminalInstances((prev) =>
         prev.map((inst) =>
           inst.id === targetInstId
@@ -4641,6 +4977,8 @@ export default function App() {
                     logs: [],
                     isRunning: false,
                     input: '',
+                    lastExitCode: null,
+                    lastCommand: undefined,
                   },
                 },
               }
@@ -4754,7 +5092,7 @@ export default function App() {
       return;
     }
 
-    const isBuildRelatedCmd = /\b(build|test)\b/i.test(cleanCmd);
+    const isBuildRelatedCmd = autoSubKey === 'build';
 
     setShowTerminal(true);
     setTerminalInstances((prev) =>
@@ -4762,6 +5100,7 @@ export default function App() {
         inst.id === targetInstId
           ? {
               ...inst,
+              activeSubTab: !explicitSubTabKey ? targetSubKey : inst.activeSubTab,
               subTabs: {
                 ...inst.subTabs,
                 [targetSubKey]: {
@@ -4863,8 +5202,60 @@ export default function App() {
         );
       }
 
+      setTerminalInstances((prev) =>
+        prev.map((inst) =>
+          inst.id === targetInstId
+            ? {
+                ...inst,
+                status: executionExitCode === 0 ? 'success' : 'error',
+                subTabs: {
+                  ...inst.subTabs,
+                  [targetSubKey]: {
+                    ...inst.subTabs[targetSubKey],
+                    lastExitCode: executionExitCode,
+                    lastCommand: cleanCmd,
+                  },
+                  ...(isBuildRelatedCmd && targetSubKey !== 'build'
+                    ? {
+                        build: {
+                          ...inst.subTabs.build,
+                          lastExitCode: executionExitCode,
+                          lastCommand: cleanCmd,
+                        },
+                      }
+                    : {}),
+                },
+              }
+            : inst
+        )
+      );
+
       const passed = executionExitCode === 0;
       const lowerCmd = cmd.toLowerCase();
+      const analysis = analyzeTerminalExecutionOutput(cmd, outputText, executionExitCode);
+      const continuousRun: TerminalContinuousRun = {
+        id: `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        command: cleanCmd,
+        executedAt: new Date().toLocaleTimeString(),
+        exitCode: executionExitCode,
+        analysis,
+      };
+      const isRepoCmd =
+        Boolean(activeRepo) && isRepoFocusedTerminalCommand(cmd, activeRepo?.repo);
+
+      if (displayBoardMode === 'split' && activeRepo && isRepoCmd) {
+        // Continuous input for Repo workflow updates the Repos pane (whichever side left/right it occupies)
+        setRepoContinuousRuns((prev) => [...prev, continuousRun].slice(-12));
+        setActiveRepoRunId(continuousRun.id);
+        setDisplayBoardMode('split');
+      } else {
+        setTerminalExecutionAnalysis(analysis);
+        setExecutionContinuousRuns((prev) => [...prev, continuousRun].slice(-12));
+        setActiveExecRunId(continuousRun.id);
+        setDisplayBoardMode((prev) =>
+          prev === 'split' && activeRepo ? 'split' : 'test'
+        );
+      }
       const isProbeOrSecurityCmd =
         lowerCmd.startsWith('curl') ||
         lowerCmd.includes('invoke-webrequest') ||
@@ -5193,7 +5584,7 @@ export default function App() {
       (isSec
         ? `security audit ${cleanUrl || targetRepo}`
         : isApp
-        ? `curl -i -A "anchor-test-client/1.0" ${cleanUrl || `https://${targetRepo}${targetFile}`}`
+        ? `curl -i ${cleanUrl || `https://${targetRepo}${targetFile}`}`
         : 'npm test');
     const newTicketId = `INC-${generateTicketNumber()}`;
 
@@ -5347,7 +5738,7 @@ export default function App() {
         targetReport?.verificationCommand ||
         (targetReport?.issueType === 'security_audit'
           ? `security audit ${targetReport?.targetUrl || targetReport?.repo}`
-          : `curl -i -A "anchor-test-client/1.0" ${targetReport?.targetUrl || targetReport?.repo}`);
+          : `curl -i ${targetReport?.targetUrl || targetReport?.repo}`);
       await handleRunCodespaceCommand(verifyCmd);
     } else {
       await handleRunCodespaceCommand('git status && npm test');
@@ -5999,6 +6390,7 @@ export default function App() {
                   : prev
               );
             }}
+            onSyncTerminalExecution={handleSyncIntegrationExecution}
             isDark={isDark}
           />
         </main>
@@ -6040,7 +6432,7 @@ export default function App() {
                     ? `anchor test ${targetReport.targetUrl} && security audit ${targetReport.targetUrl}`
                     : `security audit ${targetReport.repo}`
                   : targetReport?.issueType === 'app_endpoint'
-                  ? `curl -i -A "anchor-test-client/1.0" ${targetReport.targetUrl || targetReport.repo}`
+                  ? `curl -i ${targetReport.targetUrl || targetReport.repo}`
                   : 'npm test');
               setIncidentReports((prev) =>
                 prev.map((rep) =>
@@ -7729,12 +8121,20 @@ export default function App() {
             inert={!isCodeDrawerOpen ? true : undefined}
             className={`shrink-0 transition-[max-height,width,opacity,border-color] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
               isCodeDrawerOpen
-                ? 'w-full lg:w-[440px] max-h-[4800px] lg:max-h-none opacity-100 border-t lg:border-t-0 lg:border-l border-[#d0d7de] dark:border-[#30363d] overflow-x-hidden lg:overflow-y-visible'
+                ? `${
+                    displayBoardMode === 'split' && activeRepo && terminalExecutionAnalysis
+                      ? 'w-full lg:w-[700px] xl:w-[780px]'
+                      : 'w-full lg:w-[440px]'
+                  } max-h-[4800px] lg:max-h-none opacity-100 border-t lg:border-t-0 lg:border-l border-[#d0d7de] dark:border-[#30363d] overflow-x-hidden lg:overflow-y-visible`
                 : 'w-full lg:w-0 max-h-0 lg:max-h-none opacity-0 border-t-0 lg:border-l-0 border-transparent overflow-hidden pointer-events-none select-none'
             }`}
           >
             <section
-              className={`w-full lg:w-[440px] h-full bg-white dark:bg-[#0d1117] flex flex-col justify-between transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
+              className={`w-full ${
+                displayBoardMode === 'split' && activeRepo && terminalExecutionAnalysis
+                  ? 'lg:w-[700px] xl:w-[780px]'
+                  : 'lg:w-[440px]'
+              } h-full bg-white dark:bg-[#0d1117] flex flex-col justify-between transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
                 isCodeDrawerOpen
                   ? 'translate-y-0 lg:translate-x-0 opacity-100'
                   : 'translate-y-3 lg:translate-y-0 lg:translate-x-8 opacity-0'
@@ -8078,52 +8478,514 @@ export default function App() {
                     </div>
                   </div>
                 )}
-              </div>
 
-              {/* Syntax-Highlighted Code Lines */}
-              <div className="flex-1 bg-white dark:bg-black p-3 overflow-x-auto font-mono text-xs leading-relaxed min-h-[180px]">
-                {displayedCodeLines.length === 0 ? (
-                  <div className="h-full flex items-center justify-center text-black/60 dark:text-white/60 text-xs py-10 text-center">
-                    Search and track any repository channel to inspect live source files.
-                  </div>
-                ) : (
-                  (() => {
-                    const viewerLang = detectCodeLanguage(activeFile?.path, activeFile?.language);
-                    return displayedCodeLines.map((lineText, idx) => {
-                      const displayLineNum = idx + 1;
-                      const isTargetLine = displayLineNum === highlightedLine;
-
-                      return (
-                        <div
-                          key={displayLineNum}
-                          onClick={() => setHighlightedLine(displayLineNum)}
-                          className={`flex items-start gap-3 px-2 py-0.5 rounded cursor-pointer ${
-                            isTargetLine
-                              ? 'bg-red-500/20 text-black dark:text-white font-semibold'
-                              : 'text-black dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900'
+                {/* Display Board Controls Bar: sits directly under "Search any repository in the sidebar to inspect files" / metadata, on top of the display board (not inside it) */}
+                {(activeRepo || terminalExecutionAnalysis) && (
+                  <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 pt-2 border-t border-[#d0d7de]/70 dark:border-[#30363d]/70">
+                    {/* Left Edge: Conditional Repos & Execution Tag Placeholders */}
+                    <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                      {activeRepo && (
+                        <button
+                          type="button"
+                          onClick={() => setDisplayBoardMode('repo')}
+                          title="Show Repositories workflow in full"
+                          className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold border cursor-pointer transition-colors ${
+                            displayBoardMode === 'repo'
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : displayBoardMode === 'split'
+                              ? 'bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/40'
+                              : 'bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] border-[#d0d7de] dark:border-[#30363d] hover:border-blue-500'
                           }`}
                         >
-                          <span className="w-7 text-right text-black/50 dark:text-white/50 select-none tabular-nums shrink-0">
-                            {displayLineNum}
-                          </span>
-                          <span className="whitespace-pre">
-                            {renderSyntaxHighlightedLine(lineText, viewerLang.id)}
-                          </span>
-                        </div>
-                      );
-                    });
-                  })()
+                          Repos
+                        </button>
+                      )}
+                      {terminalExecutionAnalysis && (
+                        <button
+                          type="button"
+                          onClick={() => setDisplayBoardMode('test')}
+                          title={`Show ${terminalExecutionAnalysis.tag} workflow in full`}
+                          className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold border cursor-pointer transition-colors ${
+                            displayBoardMode === 'test'
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : displayBoardMode === 'split'
+                              ? 'bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/40'
+                              : 'bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] border-[#d0d7de] dark:border-[#30363d] hover:border-blue-500'
+                          }`}
+                        >
+                          {terminalExecutionAnalysis.tag}
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Center: br Split Toggle (ONLY visible when BOTH Repos and Execution Tag workflows exist) */}
+                    <div className="flex items-center justify-center">
+                      {activeRepo && terminalExecutionAnalysis && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (displayBoardMode === 'split') {
+                              setDisplayBoardMode(preSplitDisplayMode);
+                            } else {
+                              setPreSplitDisplayMode(
+                                displayBoardMode === 'repo' ? 'repo' : 'test'
+                              );
+                              setDisplayBoardMode('split');
+                            }
+                          }}
+                          aria-pressed={displayBoardMode === 'split'}
+                          title={
+                            displayBoardMode === 'split'
+                              ? 'Collapse side-by-side split view and restore initial workflow'
+                              : 'View Repos and execution outputs side by side'
+                          }
+                          className={`px-2.5 py-0.5 rounded text-[11px] font-mono font-bold border cursor-pointer transition-colors ${
+                            displayBoardMode === 'split'
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] border-[#d0d7de] dark:border-[#30363d] hover:border-blue-500'
+                          }`}
+                        >
+                          br
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Right Edge: Icon-Only Full Display, Copy & Download Buttons */}
+                    <div className="flex items-center justify-end gap-1 shrink-0">
+                      {((displayBoardMode === 'repo' && activeRepo && (activeFile || repoContinuousRuns.length > 0)) ||
+                        (displayBoardMode === 'test' && terminalExecutionAnalysis) ||
+                        (displayBoardMode === 'split' && activeRepo && terminalExecutionAnalysis)) && (
+                        <>
+                          <button
+                            type="button"
+                            aria-label={
+                              isDisplayBoardExpandedAll
+                                ? 'Collapse outputs to single accordion view'
+                                : 'Full display all outputs'
+                            }
+                            aria-pressed={isDisplayBoardExpandedAll}
+                            onClick={() => setIsDisplayBoardExpandedAll((prev) => !prev)}
+                            title={
+                              isDisplayBoardExpandedAll
+                                ? 'Accordion view (collapse previous outputs)'
+                                : 'Full display (expand all outputs with chambered scroll)'
+                            }
+                            className={`p-1 rounded border cursor-pointer transition-colors ${
+                              isDisplayBoardExpandedAll
+                                ? 'border-blue-500 bg-blue-600 text-white'
+                                : 'border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#656d76] dark:text-[#8b949e] hover:text-[#1f2328] dark:hover:text-[#e6edf3]'
+                            }`}
+                          >
+                            {isDisplayBoardExpandedAll ? (
+                              <Minimize2 className="w-3.5 h-3.5" />
+                            ) : (
+                              <Maximize2 className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Copy display content"
+                            onClick={handleCopyDisplayBoard}
+                            title={copiedDisplayBoard ? 'Copied' : 'Copy display content'}
+                            className="p-1 rounded border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#656d76] dark:text-[#8b949e] hover:text-[#1f2328] dark:hover:text-[#e6edf3] cursor-pointer transition-colors"
+                          >
+                            {copiedDisplayBoard ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-500" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Download display content"
+                            onClick={handleDownloadDisplayBoard}
+                            title="Download display content as .txt"
+                            className="p-1 rounded border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#656d76] dark:text-[#8b949e] hover:text-[#1f2328] dark:hover:text-[#e6edf3] cursor-pointer transition-colors"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
                 )}
+              </div>
+
+              {/* Display Board Body: Repo Code, Execution Analysis, or br Side-by-Side Split with Rotate & Chambered Scroll */}
+              <div className="flex-1 bg-white dark:bg-black p-3 font-mono text-xs leading-relaxed min-h-[180px]">
+                {(() => {
+                  const renderAnalysisDetailBlock = (
+                    analysisData: TerminalExecutionAnalysis
+                  ) => (
+                    <div className="space-y-3">
+                      <div
+                        className={`p-2.5 rounded-lg border text-xs font-semibold flex items-center gap-2 ${
+                          analysisData.verdict === 'success'
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                            : 'border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300'
+                        }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            analysisData.verdict === 'success' ? 'bg-emerald-500' : 'bg-red-500'
+                          }`}
+                        />
+                        <span>{analysisData.headline}</span>
+                      </div>
+
+                      {analysisData.observations.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-bold text-neutral-500 dark:text-neutral-400">
+                            Key Observations &amp; Deductions:
+                          </div>
+                          {analysisData.observations.map((obs, obsIdx) => (
+                            <div
+                              key={`${obs.title}-${obsIdx}`}
+                              className={`p-2 rounded border text-[11px] space-y-0.5 ${
+                                obs.severity === 'error'
+                                  ? 'border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300'
+                                  : obs.severity === 'warn'
+                                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                  : obs.severity === 'ok'
+                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                  : 'border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 text-neutral-800 dark:text-neutral-200'
+                              }`}
+                            >
+                              <div className="font-bold">{obs.title}</div>
+                              <div className="opacity-90">{obs.detail}</div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-bold text-neutral-500 dark:text-neutral-400">
+                          Line-by-Line Output ({analysisData.lines.length} lines):
+                        </div>
+                        {analysisData.lines.map((line) => (
+                          <div
+                            key={line.lineNum}
+                            className={`p-2 rounded border text-[11px] space-y-1 ${
+                              line.status === 'error'
+                                ? 'border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300'
+                                : line.status === 'warn'
+                                ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                : line.status === 'ok'
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                : 'border-neutral-200 dark:border-neutral-800 text-neutral-800 dark:text-neutral-200'
+                            }`}
+                          >
+                            <div className="flex items-start gap-2">
+                              <span className="shrink-0 font-bold tabular-nums text-neutral-400">
+                                L{line.lineNum}:
+                              </span>
+                              <span className="whitespace-pre-wrap break-all">{line.text}</span>
+                            </div>
+                            {line.reason && (
+                              <div className="pl-6 text-[10px] opacity-80 italic">
+                                → {line.reason}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+
+                  const renderAccordionRunsList = (
+                    runs: TerminalContinuousRun[],
+                    selectedRunId: string | null,
+                    onToggleRun: (id: string) => void
+                  ) => (
+                    <div className="space-y-2">
+                      {runs.map((run, idx) => {
+                        const isLatest = idx === runs.length - 1;
+                        const effectiveSelectedId =
+                          selectedRunId === null && runs.length === 1
+                            ? run.id
+                            : selectedRunId ?? (isLatest ? run.id : null);
+                        const isOpen =
+                          isDisplayBoardExpandedAll || effectiveSelectedId === run.id;
+
+                        return (
+                          <div
+                            key={run.id}
+                            className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/40 dark:bg-neutral-950/50 overflow-hidden"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onToggleRun(run.id)}
+                              aria-expanded={isOpen}
+                              className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer transition-colors"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                    run.exitCode === 0 ? 'bg-emerald-500' : 'bg-red-500'
+                                  }`}
+                                />
+                                <span className="text-[11px] font-semibold truncate text-neutral-800 dark:text-neutral-200">
+                                  [{run.analysis.tag}] $ {run.command}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-[10px] tabular-nums text-neutral-500 dark:text-neutral-400">
+                                  {run.executedAt}
+                                </span>
+                                {isOpen ? (
+                                  <ChevronUp className="w-3.5 h-3.5 text-neutral-500 dark:text-neutral-400 shrink-0" />
+                                ) : (
+                                  <ChevronDown className="w-3.5 h-3.5 text-neutral-500 dark:text-neutral-400 shrink-0" />
+                                )}
+                              </div>
+                            </button>
+                            {isOpen && (
+                              <div className="p-2.5 border-t border-neutral-200 dark:border-neutral-800 bg-white dark:bg-black">
+                                {renderAnalysisDetailBlock(run.analysis)}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+
+                  const renderExecutionWorkflowPane = () => {
+                    if (!terminalExecutionAnalysis) return null;
+                    const runsToRender =
+                      executionContinuousRuns.length > 0
+                        ? executionContinuousRuns
+                        : [
+                            {
+                              id: 'exec-current',
+                              command: terminalExecutionAnalysis.tag,
+                              executedAt: '',
+                              exitCode: terminalExecutionAnalysis.verdict === 'success' ? 0 : 1,
+                              analysis: terminalExecutionAnalysis,
+                            },
+                          ];
+
+                    return renderAccordionRunsList(
+                      runsToRender,
+                      activeExecRunId,
+                      (clickedId) => {
+                        if (isDisplayBoardExpandedAll) {
+                          setIsDisplayBoardExpandedAll(false);
+                          setActiveExecRunId(clickedId);
+                        } else {
+                          setActiveExecRunId((prev) => (prev === clickedId ? '__none__' : clickedId));
+                        }
+                      }
+                    );
+                  };
+
+                  const renderRepoWorkflowPane = () => {
+                    const viewerLang = detectCodeLanguage(activeFile?.path, activeFile?.language);
+                    const hasRepoRuns = repoContinuousRuns.length > 0;
+                    const isFileSourceOpen =
+                      isDisplayBoardExpandedAll || !hasRepoRuns || activeRepoRunId === '__source__';
+
+                    return (
+                      <div className="space-y-3">
+                        {hasRepoRuns &&
+                          renderAccordionRunsList(
+                            repoContinuousRuns,
+                            activeRepoRunId,
+                            (clickedId) => {
+                              if (isDisplayBoardExpandedAll) {
+                                setIsDisplayBoardExpandedAll(false);
+                                setActiveRepoRunId(clickedId);
+                              } else {
+                                setActiveRepoRunId((prev) =>
+                                  prev === clickedId ? '__none__' : clickedId
+                                );
+                              }
+                            }
+                          )}
+
+                        {displayedCodeLines.length === 0 ? (
+                          !hasRepoRuns && (
+                            <div className="h-full flex items-center justify-center text-black/60 dark:text-white/60 text-xs py-10 text-center">
+                              Search and track any repository channel to inspect live source files.
+                            </div>
+                          )
+                        ) : hasRepoRuns ? (
+                          <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 overflow-hidden">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isDisplayBoardExpandedAll) {
+                                  setIsDisplayBoardExpandedAll(false);
+                                  setActiveRepoRunId('__source__');
+                                } else {
+                                  setActiveRepoRunId((prev) =>
+                                    prev === '__source__' ? '__none__' : '__source__'
+                                  );
+                                }
+                              }}
+                              aria-expanded={isFileSourceOpen}
+                              className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left bg-neutral-50/40 dark:bg-neutral-950/50 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer transition-colors"
+                            >
+                              <span className="text-[11px] font-semibold truncate text-neutral-800 dark:text-neutral-200">
+                                {activeFile?.path || 'Source File'} ({displayedCodeLines.length} lines)
+                              </span>
+                              {isFileSourceOpen ? (
+                                <ChevronUp className="w-3.5 h-3.5 text-neutral-500 dark:text-neutral-400 shrink-0" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5 text-neutral-500 dark:text-neutral-400 shrink-0" />
+                              )}
+                            </button>
+                            {isFileSourceOpen && (
+                              <div className="p-2 border-t border-neutral-200 dark:border-neutral-800 bg-white dark:bg-black">
+                                {displayedCodeLines.map((lineText, idx) => {
+                                  const displayLineNum = idx + 1;
+                                  const isTargetLine = displayLineNum === highlightedLine;
+
+                                  return (
+                                    <div
+                                      key={displayLineNum}
+                                      onClick={() => setHighlightedLine(displayLineNum)}
+                                      className={`flex items-start gap-3 px-2 py-0.5 rounded cursor-pointer ${
+                                        isTargetLine
+                                          ? 'bg-red-500/20 text-black dark:text-white font-semibold'
+                                          : 'text-black dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900'
+                                      }`}
+                                    >
+                                      <span className="w-7 text-right text-black/50 dark:text-white/50 select-none tabular-nums shrink-0">
+                                        {displayLineNum}
+                                      </span>
+                                      <span className="whitespace-pre">
+                                        {renderSyntaxHighlightedLine(lineText, viewerLang.id)}
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div>
+                            {displayedCodeLines.map((lineText, idx) => {
+                              const displayLineNum = idx + 1;
+                              const isTargetLine = displayLineNum === highlightedLine;
+
+                              return (
+                                <div
+                                  key={displayLineNum}
+                                  onClick={() => setHighlightedLine(displayLineNum)}
+                                  className={`flex items-start gap-3 px-2 py-0.5 rounded cursor-pointer ${
+                                    isTargetLine
+                                      ? 'bg-red-500/20 text-black dark:text-white font-semibold'
+                                      : 'text-black dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900'
+                                  }`}
+                                >
+                                  <span className="w-7 text-right text-black/50 dark:text-white/50 select-none tabular-nums shrink-0">
+                                    {displayLineNum}
+                                  </span>
+                                  <span className="whitespace-pre">
+                                    {renderSyntaxHighlightedLine(lineText, viewerLang.id)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  };
+
+                  if (!activeRepo && !terminalExecutionAnalysis) {
+                    return (
+                      <div className="h-full flex items-center justify-center text-black/60 dark:text-white/60 text-xs py-10 text-center">
+                        Search and track any repository channel to inspect live source files.
+                      </div>
+                    );
+                  }
+
+                  const boardContentKey = `${displayBoardMode}-${isDisplayBoardExpandedAll}-${executionContinuousRuns.length}-${repoContinuousRuns.length}-${activeExecRunId || ''}-${activeRepoRunId || ''}-${activeFile?.path || ''}`;
+
+                  if (displayBoardMode === 'split' && activeRepo && terminalExecutionAnalysis) {
+                    const leftLabel = isDisplayBoardSwapped
+                      ? terminalExecutionAnalysis.tag
+                      : `Repos · ${activeRepo.repo.split('/')[1] || activeRepo.repo}`;
+                    const rightLabel = isDisplayBoardSwapped
+                      ? `Repos · ${activeRepo.repo.split('/')[1] || activeRepo.repo}`
+                      : terminalExecutionAnalysis.tag;
+
+                    return (
+                      <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-2 h-full min-h-[220px]">
+                        {/* Left Workflow Pane */}
+                        <div className="min-w-0 flex flex-col">
+                          <div className="mb-2 pb-1 border-b border-neutral-200 dark:border-neutral-800 text-[10px] font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 truncate">
+                            {leftLabel}
+                          </div>
+                          <ChamberedWorkflowViewport
+                            maxHeightClass="max-h-[360px]"
+                            contentKey={`${boardContentKey}-left-${isDisplayBoardSwapped}`}
+                          >
+                            {isDisplayBoardSwapped
+                              ? renderExecutionWorkflowPane()
+                              : renderRepoWorkflowPane()}
+                          </ChamberedWorkflowViewport>
+                        </div>
+
+                        {/* Vertical Separating Line with Centered Rotate Toggle */}
+                        <div className="relative flex md:flex-col items-center justify-center min-h-[28px] md:min-h-0 md:min-w-[26px]">
+                          <div className="h-px w-full md:w-px md:h-full bg-[#d0d7de] dark:bg-[#30363d]" />
+                          <button
+                            type="button"
+                            onClick={() => setIsDisplayBoardSwapped((prev) => !prev)}
+                            aria-label="Rotate workflows left and right"
+                            title={
+                              isDisplayBoardSwapped
+                                ? 'Rotate back: Repos Left / Execution Right'
+                                : 'Rotate: Swap Left and Right workflows'
+                            }
+                            className="absolute z-10 p-1.5 rounded-full border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] text-[#656d76] dark:text-[#8b949e] hover:text-blue-600 dark:hover:text-blue-400 hover:border-blue-500 shadow-sm cursor-pointer transition-colors"
+                          >
+                            <ArrowLeftRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        {/* Right Workflow Pane */}
+                        <div className="min-w-0 flex flex-col">
+                          <div className="mb-2 pb-1 border-b border-neutral-200 dark:border-neutral-800 text-[10px] font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 truncate">
+                            {rightLabel}
+                          </div>
+                          <ChamberedWorkflowViewport
+                            maxHeightClass="max-h-[360px]"
+                            contentKey={`${boardContentKey}-right-${isDisplayBoardSwapped}`}
+                          >
+                            {isDisplayBoardSwapped
+                              ? renderRepoWorkflowPane()
+                              : renderExecutionWorkflowPane()}
+                          </ChamberedWorkflowViewport>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <ChamberedWorkflowViewport
+                      maxHeightClass="max-h-[340px]"
+                      contentKey={boardContentKey}
+                    >
+                      {displayBoardMode === 'test' && terminalExecutionAnalysis
+                        ? renderExecutionWorkflowPane()
+                        : renderRepoWorkflowPane()}
+                    </ChamberedWorkflowViewport>
+                  );
+                })()}
               </div>
 
               {/* Persistent Multi-Terminal Session Drawer */}
               <div ref={terminalSectionRef}>
                 {showTerminal && (
                   <div className="border-t border-neutral-200 dark:border-neutral-800 bg-white dark:bg-black p-3 space-y-2 relative">
-                    {/* Summary View at the Top of the Terminal Area: Only renders when Build has active Running/Success/Failure output (no Idle instructional writings) */}
+                    {/* Summary View at the Top of the Terminal Area: Only renders when active terminal execution has Running/Success/Failure output */}
                     {(() => {
-                      const buildSummary = deriveBuildSubTabSummary(
-                        activeTerminalInstance.subTabs.build
+                      const buildSummary = deriveTerminalInstanceSummary(
+                        activeTerminalInstance
                       );
                       if (buildSummary.status === 'Idle') return null;
 
@@ -8157,47 +9019,9 @@ export default function App() {
                       );
                     })()}
 
-                    {/* Row 1: Visual Tab Bar with Number Badges, Status Icons, Close/Rename buttons, CPU/MEM/Net Gauges & Session Drawer */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 dark:border-neutral-800 pb-1.5 text-xs font-mono text-black dark:text-white">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        {/* Static Codespace text indicator + Small Memory & CPU & Network Gauge */}
-                        <span className="px-1.5 py-0.5 text-[11px] font-mono font-bold text-black dark:text-white select-none shrink-0 tracking-tight">
-                          Codespace & CLI
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setCodespaceProcessActive((prev) => !prev)}
-                          title="Codespace Container Telemetry (CPU & Memory update every few seconds — click to toggle process telemetry monitor)"
-                          className={`px-1.5 py-0.5 rounded border text-[10px] font-mono inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
-                            isCodespaceProcessRunning
-                              ? 'border-emerald-500/40 bg-emerald-500/10 text-black dark:text-white'
-                              : 'border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-neutral-500'
-                          }`}
-                        >
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              isCodespaceProcessRunning
-                                ? 'bg-emerald-500 animate-pulse'
-                                : 'bg-neutral-400'
-                            }`}
-                          />
-                          <span className="tabular-nums">
-                            CPU {codespaceResourceMetrics.cpuPercent}% · MEM{' '}
-                            {codespaceResourceMetrics.memoryMb}MB
-                          </span>
-                        </button>
-                        <div
-                          title="Live measured browser network throughput (Upload / Download)"
-                          className="px-1.5 py-0.5 rounded border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-[10px] font-mono text-neutral-500 dark:text-neutral-400 select-none shrink-0"
-                        >
-                          <span className="tabular-nums">
-                            ▲{networkMetrics.upKb} ▼{networkMetrics.downKb} KB/s
-                          </span>
-                        </div>
-                        <span className="text-neutral-300 dark:text-neutral-700 select-none shrink-0">
-                          |
-                        </span>
-
+                    {/* Row 1: Compact Terminal Tabs + Primary Actions (Run, PRs, Workspace Overflow) */}
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-neutral-200 dark:border-neutral-800 pb-1.5 text-xs font-mono text-black dark:text-white">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                         {/* Interactive Visual Tab Bar */}
                         {terminalInstances.map((inst, tabIdx) => {
                           const isCurrentInstance = inst.id === activeTerminalInstance.id;
@@ -8285,109 +9109,174 @@ export default function App() {
                           );
                         })}
 
-                        {/* '+' Button: Creates new terminal when only 1 exists, or activates dropdown list of existing terminals when > 1 */}
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            aria-expanded={hasMultipleTerminals ? showTerminalsDropdown : undefined}
-                            title={
-                              hasMultipleTerminals
-                                ? 'Toggle Open Terminals Dropdown List'
-                                : 'Create New Terminal Session Tab (Alt+T)'
+                        {/* '+' Button: Creates new terminal when only 1 exists, or toggles Open Terminals dropdown (with + New Terminal inside) when > 1 */}
+                        <button
+                          type="button"
+                          aria-expanded={hasMultipleTerminals ? showTerminalsDropdown : undefined}
+                          title={
+                            hasMultipleTerminals
+                              ? 'Open Terminals Switcher & + New Terminal'
+                              : 'Create New Terminal Session Tab (Alt+T)'
+                          }
+                          onClick={() => {
+                            if (hasMultipleTerminals) {
+                              setShowTerminalsDropdown((prev) => {
+                                const next = !prev;
+                                if (next) {
+                                  setShowPrimaryInstanceDropdown(false);
+                                  setShowSecondaryInstanceDropdown(false);
+                                  setShowSubTabDropdown(false);
+                                  setShowSecondarySubTabDropdown(false);
+                                  setShowTerminalOverflowMenu(false);
+                                  setShowSplitLayoutMenu(false);
+                                  setShowTerminalToolsMenu(false);
+                                }
+                                return next;
+                              });
+                            } else {
+                              handleCreateNewTerminalInstance();
                             }
-                            onClick={() => {
-                              if (hasMultipleTerminals) {
-                                setShowTerminalsDropdown((prev) => {
-                                  const next = !prev;
-                                  if (next) {
-                                    setShowPrimaryInstanceDropdown(false);
-                                    setShowSecondaryInstanceDropdown(false);
-                                    setShowSubTabDropdown(false);
-                                    setShowSecondarySubTabDropdown(false);
-                                  }
-                                  return next;
-                                });
-                              } else {
-                                handleCreateNewTerminalInstance();
-                              }
-                            }}
-                            className={`px-2 py-0.5 rounded text-[11px] font-mono border flex items-center gap-1 shrink-0 cursor-pointer ${
-                              showTerminalsDropdown && hasMultipleTerminals
-                                ? 'bg-blue-600 text-white border-blue-600 font-semibold'
-                                : 'border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500'
-                            }`}
-                          >
-                            <Plus className="w-3 h-3" />
-                            {hasMultipleTerminals && <ChevronDown className="w-2.5 h-2.5" />}
-                          </button>
-
-                          {hasMultipleTerminals && (
-                            <button
-                              type="button"
-                              title="Create New Terminal Session Tab (Alt+T)"
-                              onClick={handleCreateNewTerminalInstance}
-                              className="px-2 py-0.5 rounded text-[11px] font-mono border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500 shrink-0 cursor-pointer"
-                            >
-                              New
-                            </button>
-                          )}
-                        </div>
+                          }}
+                          className={`px-2 py-0.5 rounded text-[11px] font-mono border flex items-center gap-1 shrink-0 cursor-pointer ${
+                            showTerminalsDropdown && hasMultipleTerminals
+                              ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                              : 'border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500'
+                          }`}
+                        >
+                          <Plus className="w-3 h-3" />
+                          {hasMultipleTerminals && <ChevronDown className="w-2.5 h-2.5" />}
+                        </button>
                       </div>
 
-                      {/* Right Controls: Session Summary Drawer Toggle + 'Run' & 'Push' */}
+                      {/* Right Controls: Primary Run & PRs + Compact Workspace Overflow (Telemetry, Sessions, Issue) */}
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
-                          onClick={() => setShowSessionSummaryDrawer((prev) => !prev)}
-                          title="Toggle Terminal Session Engines & System Metrics Drawer"
-                          className={`px-2 py-0.5 rounded text-[11px] font-mono border flex items-center gap-1 cursor-pointer transition-colors ${
-                            showSessionSummaryDrawer
-                              ? 'bg-blue-600 text-white border-blue-600 font-semibold'
-                              : 'border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-neutral-400'
-                          }`}
-                        >
-                          <Layers className="w-3 h-3" />
-                          <span>Sessions</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleOpenBugModalFromTerminal}
-                          title="Log a new Repository, App Endpoint, or Security Audit issue from this terminal session"
-                          className="px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500 flex items-center gap-1 cursor-pointer"
-                        >
-                          <Plus className="w-3 h-3 text-blue-600 dark:text-blue-400" />
-                          <span>Issue</span>
-                        </button>
-                        <button
-                          type="button"
+                          title="Run repository build & test suite (npm run build && npm test)"
                           onClick={() =>
                             handleRunCodespaceCommand(
                               'npm run build && npm test',
-                              activeTerminalInstance.id,
-                              activeTerminalInstance.activeSubTab
+                              activeTerminalInstance.id
                             )
                           }
                           disabled={isRunningTerminal}
-                          className="px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white cursor-pointer"
+                          className="px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500 disabled:opacity-40 cursor-pointer whitespace-nowrap"
                         >
                           Run
                         </button>
                         <button
                           type="button"
+                          title="Inspect git working tree & open GitHub Pull Requests"
                           onClick={() =>
                             handleRunCodespaceCommand(
                               'git status && gh pr list',
-                              activeTerminalInstance.id,
-                              activeTerminalInstance.activeSubTab
+                              activeTerminalInstance.id
                             )
                           }
                           disabled={isRunningTerminal}
-                          className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
+                          className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white cursor-pointer whitespace-nowrap"
                         >
                           PRs
                         </button>
+                        <button
+                          type="button"
+                          aria-expanded={showTerminalOverflowMenu}
+                          aria-label="Workspace telemetry, sessions, and issue actions"
+                          title="Codespace Telemetry, Sessions & New Issue"
+                          onClick={() => {
+                            setShowTerminalOverflowMenu((prev) => {
+                              const next = !prev;
+                              if (next) {
+                                setShowTerminalsDropdown(false);
+                                setShowPrimaryInstanceDropdown(false);
+                                setShowSecondaryInstanceDropdown(false);
+                                setShowSubTabDropdown(false);
+                                setShowSecondarySubTabDropdown(false);
+                                setShowSplitLayoutMenu(false);
+                                setShowTerminalToolsMenu(false);
+                              }
+                              return next;
+                            });
+                          }}
+                          className={`px-1.5 py-0.5 rounded border flex items-center gap-1 cursor-pointer transition-colors ${
+                            showTerminalOverflowMenu || showSessionSummaryDrawer
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              isCodespaceProcessRunning ? 'bg-emerald-500' : 'bg-neutral-400'
+                            }`}
+                          />
+                          <MoreHorizontal className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
+
+                    {/* Inline Push-Down Workspace, Telemetry, Sessions & Issue Strip */}
+                    {showTerminalOverflowMenu && (
+                      <div className="p-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-black dark:text-white">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-bold text-black dark:text-white select-none">
+                            Codespace &amp; CLI
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setCodespaceProcessActive((prev) => !prev)}
+                            title="Codespace Container Telemetry (click to toggle polling)"
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                              isCodespaceProcessRunning
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-black dark:text-white'
+                                : 'border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-neutral-500'
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                isCodespaceProcessRunning
+                                  ? 'bg-emerald-500 animate-pulse'
+                                  : 'bg-neutral-400'
+                              }`}
+                            />
+                            <span className="tabular-nums">
+                              CPU {codespaceResourceMetrics.cpuPercent}% · MEM{' '}
+                              {codespaceResourceMetrics.memoryMb}MB
+                            </span>
+                          </button>
+                          <span className="px-1.5 py-0.5 rounded border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-[10px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+                            ▲{networkMetrics.upKb} ▼{networkMetrics.downKb} KB/s
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowSessionSummaryDrawer((prev) => !prev);
+                              setShowTerminalOverflowMenu(false);
+                            }}
+                            className={`px-2 py-0.5 rounded border flex items-center gap-1 cursor-pointer transition-colors ${
+                              showSessionSummaryDrawer
+                                ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                : 'border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500'
+                            }`}
+                          >
+                            <Layers className="w-3 h-3" />
+                            <span>Sessions</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowTerminalOverflowMenu(false);
+                              handleOpenBugModalFromTerminal();
+                            }}
+                            className="px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500 flex items-center gap-1 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                            <span>Issue</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Inline Push-Down Open Terminals Selector Panel (Prevents clipping & overlap across narrow drawers) */}
                     {showTerminalsDropdown && hasMultipleTerminals && (
@@ -8602,8 +9491,9 @@ export default function App() {
 
                       return (
                         <div className="space-y-1.5 text-xs font-mono text-black dark:text-white">
+                          {/* Row 2: Minimal Single Strip (Build/Logs + Split Layout + Filter + Download + Tools Menu) */}
                           <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <div className="flex flex-wrap items-center gap-1 min-w-0">
+                            <div className="flex items-center gap-1 min-w-0">
                               {/* Primary Terminal Instance Holder Trigger (when in Split View, allows picking any existing terminal e.g. t3) */}
                               {effectiveSplitDirection !== 'none' && (
                                 <button
@@ -8616,6 +9506,9 @@ export default function App() {
                                     setShowSecondaryInstanceDropdown(false);
                                     setShowSecondarySubTabDropdown(false);
                                     setShowTerminalsDropdown(false);
+                                    setShowSplitLayoutMenu(false);
+                                    setShowTerminalToolsMenu(false);
+                                    setShowTerminalOverflowMenu(false);
                                   }}
                                   className={`px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border font-semibold shrink-0 cursor-pointer ${
                                     showPrimaryInstanceDropdown
@@ -8628,7 +9521,7 @@ export default function App() {
                                 </button>
                               )}
 
-                              {/* Primary Build / Logs Trigger (separate from terminal holder) */}
+                              {/* Primary Build / Logs Trigger */}
                               <button
                                 type="button"
                                 aria-expanded={showSubTabDropdown}
@@ -8639,6 +9532,9 @@ export default function App() {
                                   setShowSecondaryInstanceDropdown(false);
                                   setShowSecondarySubTabDropdown(false);
                                   setShowTerminalsDropdown(false);
+                                  setShowSplitLayoutMenu(false);
+                                  setShowTerminalToolsMenu(false);
+                                  setShowTerminalOverflowMenu(false);
                                 }}
                                 className={`px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border font-semibold shrink-0 cursor-pointer ${
                                   showSubTabDropdown
@@ -8657,102 +9553,259 @@ export default function App() {
                                 <ChevronDown className="w-3 h-3 shrink-0" />
                               </button>
 
-                              {/* Split Terminal Controls: H (Horizontal split) and V (Vertical split) — requires > 1 open terminal */}
+                              {/* Single Compact Split Layout Selector Button (replaces separate H, V, Grid buttons) */}
                               <button
                                 type="button"
-                                disabled={!hasMultipleTerminals}
+                                aria-expanded={showSplitLayoutMenu}
                                 title={
                                   hasMultipleTerminals
-                                    ? 'Split Horizontally across open terminals — tap again to collapse'
-                                    : 'Open at least 2 terminals (+) to use Horizontal Split'
+                                    ? 'Choose Split Layout (Single, Horizontal, Vertical, or Grid)'
+                                    : 'Split Layout (open 2+ terminals with + to enable split view)'
                                 }
                                 onClick={() => {
+                                  setShowSplitLayoutMenu((prev) => !prev);
                                   setShowPrimaryInstanceDropdown(false);
                                   setShowSecondaryInstanceDropdown(false);
                                   setShowSubTabDropdown(false);
                                   setShowSecondarySubTabDropdown(false);
                                   setShowTerminalsDropdown(false);
-                                  handleToggleSplitTerminal('horizontal');
+                                  setShowTerminalToolsMenu(false);
+                                  setShowTerminalOverflowMenu(false);
                                 }}
-                                className={`px-1.5 py-0.5 rounded text-[11px] font-mono border shrink-0 ${
-                                  !hasMultipleTerminals
-                                    ? 'opacity-40 cursor-not-allowed border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-black dark:text-white'
+                                className={`px-1.5 py-0.5 rounded text-[11px] font-mono border flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+                                  showSplitLayoutMenu || effectiveSplitDirection !== 'none'
+                                    ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                    : 'border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500'
+                                }`}
+                              >
+                                <Columns2 className="w-3 h-3 shrink-0" />
+                                <span className="hidden sm:inline">
+                                  {effectiveSplitDirection === 'none'
+                                    ? 'Layout'
                                     : effectiveSplitDirection === 'horizontal'
-                                    ? 'bg-blue-600 text-white border-blue-600 font-semibold cursor-pointer'
-                                    : 'border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white cursor-pointer'
-                                }`}
-                              >
-                                H
-                              </button>
-                              <button
-                                type="button"
-                                disabled={!hasMultipleTerminals}
-                                title={
-                                  hasMultipleTerminals
-                                    ? 'Split Vertically across open terminals — tap again to collapse'
-                                    : 'Open at least 2 terminals (+) to use Vertical Split'
-                                }
-                                onClick={() => {
-                                  setShowPrimaryInstanceDropdown(false);
-                                  setShowSecondaryInstanceDropdown(false);
-                                  setShowSubTabDropdown(false);
-                                  setShowSecondarySubTabDropdown(false);
-                                  setShowTerminalsDropdown(false);
-                                  handleToggleSplitTerminal('vertical');
-                                }}
-                                className={`px-1.5 py-0.5 rounded text-[11px] font-mono border shrink-0 ${
-                                  !hasMultipleTerminals
-                                    ? 'opacity-40 cursor-not-allowed border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-black dark:text-white'
+                                    ? 'Split H'
                                     : effectiveSplitDirection === 'vertical'
-                                    ? 'bg-blue-600 text-white border-blue-600 font-semibold cursor-pointer'
-                                    : 'border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white cursor-pointer'
-                                }`}
-                              >
-                                V
-                              </button>
-                              <button
-                                type="button"
-                                disabled={!hasMultipleTerminals}
-                                title={
-                                  hasMultipleTerminals
-                                    ? 'Grid Split across open terminals — tap again to collapse'
-                                    : 'Open at least 2 terminals (+) to use Grid Split'
-                                }
-                                onClick={() => {
-                                  setShowPrimaryInstanceDropdown(false);
-                                  setShowSecondaryInstanceDropdown(false);
-                                  setShowSubTabDropdown(false);
-                                  setShowSecondarySubTabDropdown(false);
-                                  setShowTerminalsDropdown(false);
-                                  handleToggleSplitTerminal('grid');
-                                }}
-                                className={`px-1.5 py-0.5 rounded text-[11px] font-mono border shrink-0 ${
-                                  !hasMultipleTerminals
-                                    ? 'opacity-40 cursor-not-allowed border-neutral-300 dark:border-neutral-800 bg-white dark:bg-black text-black dark:text-white'
-                                    : effectiveSplitDirection === 'grid'
-                                    ? 'bg-blue-600 text-white border-blue-600 font-semibold cursor-pointer'
-                                    : 'border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white cursor-pointer'
-                                }`}
-                              >
-                                Grid
+                                    ? 'Split V'
+                                    : 'Grid'}
+                                </span>
+                                <ChevronDown className="w-2.5 h-2.5 shrink-0" />
                               </button>
 
-                              {/* Terminal Command History & Bookmarks Toggle */}
+                              {/* Vertical Split Secondary Pane Triggers */}
+                              {effectiveSplitDirection === 'vertical' && (
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    aria-expanded={showSecondaryInstanceDropdown}
+                                    onClick={() => {
+                                      handleFocusTerminalInstance(secondaryPaneInstance.id, false);
+                                      setShowSecondaryInstanceDropdown((prev) => !prev);
+                                      setShowSecondarySubTabDropdown(false);
+                                      setShowPrimaryInstanceDropdown(false);
+                                      setShowSubTabDropdown(false);
+                                      setShowTerminalsDropdown(false);
+                                      setShowSplitLayoutMenu(false);
+                                      setShowTerminalToolsMenu(false);
+                                    }}
+                                    className={`px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border font-semibold shrink-0 cursor-pointer ${
+                                      showSecondaryInstanceDropdown
+                                        ? 'bg-blue-600 text-white border-blue-600'
+                                        : 'bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white'
+                                    }`}
+                                  >
+                                    <span>{secondaryTermDisplay}</span>
+                                    <ChevronDown className="w-3 h-3 shrink-0" />
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    aria-expanded={showSecondarySubTabDropdown}
+                                    onClick={() => {
+                                      handleFocusTerminalInstance(secondaryPaneInstance.id, false);
+                                      setShowSecondarySubTabDropdown((prev) => !prev);
+                                      setShowSecondaryInstanceDropdown(false);
+                                      setShowPrimaryInstanceDropdown(false);
+                                      setShowSubTabDropdown(false);
+                                      setShowTerminalsDropdown(false);
+                                      setShowSplitLayoutMenu(false);
+                                      setShowTerminalToolsMenu(false);
+                                    }}
+                                    className={`px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border font-semibold shrink-0 cursor-pointer ${
+                                      showSecondarySubTabDropdown
+                                        ? 'bg-blue-600 text-white border-blue-600'
+                                        : 'bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white'
+                                    }`}
+                                  >
+                                    <span
+                                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                        secondaryPaneSession.isRunning
+                                          ? 'bg-amber-400 animate-pulse'
+                                          : 'bg-emerald-500'
+                                      }`}
+                                    />
+                                    <span>{secondarySubDisplay}</span>
+                                    <ChevronDown className="w-3 h-3 shrink-0" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Right Side of Row 2: Compact Filter + Clear (dustbin + clr) + Download + Tools Toggle */}
+                            <div className="flex flex-wrap items-center justify-end gap-1 min-w-0">
+                              <div className="relative w-[124px] sm:w-[136px] shrink-0">
+                                <Search className="w-3 h-3 text-neutral-400 absolute left-1.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                <input
+                                  type="text"
+                                  value={terminalLogFilter}
+                                  onChange={(e) => setTerminalLogFilter(e.target.value)}
+                                  placeholder="Filter logs..."
+                                  aria-label="Filter terminal logs by keyword"
+                                  className="w-full pl-5 pr-4 py-0.5 text-[11px] font-mono rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+                                />
+                                {terminalLogFilter && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setTerminalLogFilter('')}
+                                    className="absolute right-1 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-black dark:hover:text-white cursor-pointer"
+                                  >
+                                    <X className="w-2.5 h-2.5" />
+                                  </button>
+                                )}
+                              </div>
+
                               <button
                                 type="button"
-                                title="Command History & Bookmarks"
-                                aria-expanded={showTerminalHistoryPanel}
+                                title={`Clear all Build and Logs output on ${activeTerminalInstance.name}`}
+                                onClick={() => handleClearActiveTerminal(activeTerminalInstance.id)}
+                                className="px-1.5 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-red-500/60 hover:text-red-500 flex items-center gap-1 shrink-0 cursor-pointer transition-colors whitespace-nowrap"
+                              >
+                                <Trash2 className="w-3 h-3 shrink-0" />
+                                <span>clr</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                title={`Download current ${activeTerminalSession.label} session log output on ${activeTerminalInstance.name} as a raw text file (.txt)`}
+                                onClick={() =>
+                                  handleDownloadTerminalSessionLogs(activeTerminalInstance.id)
+                                }
+                                className="px-1.5 sm:px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-neutral-400 dark:hover:border-neutral-500 flex items-center gap-1 shrink-0 cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" />
+                                <span className="hidden sm:inline">Download</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                aria-expanded={showTerminalToolsMenu}
+                                title="Terminal Tools (History & Bookmarks, Macros & Themes)"
+                                onClick={() => {
+                                  setShowTerminalToolsMenu((prev) => !prev);
+                                  setShowSplitLayoutMenu(false);
+                                  setShowPrimaryInstanceDropdown(false);
+                                  setShowSecondaryInstanceDropdown(false);
+                                  setShowSubTabDropdown(false);
+                                  setShowSecondarySubTabDropdown(false);
+                                  setShowTerminalsDropdown(false);
+                                  setShowTerminalOverflowMenu(false);
+                                }}
+                                className={`px-1.5 py-0.5 rounded border flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+                                  showTerminalToolsMenu ||
+                                  showTerminalHistoryPanel ||
+                                  showTerminalSettings
+                                    ? 'bg-blue-600 text-white border-blue-600'
+                                    : 'border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500'
+                                }`}
+                              >
+                                <SlidersHorizontal className="w-3 h-3" />
+                                {bookmarkedTerminalCommands.length > 0 && (
+                                  <span className="text-[10px] tabular-nums">
+                                    {bookmarkedTerminalCommands.length}
+                                  </span>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Inline Push-Down Split Layout Picker (Single, H, V, Grid) */}
+                          {showSplitLayoutMenu && (
+                            <div className="p-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
+                                <span className="font-semibold text-black dark:text-white">
+                                  Terminal Split Layout
+                                  {!hasMultipleTerminals && ' (open 2+ terminals with + to split)'}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label="Close split layout selector"
+                                  onClick={() => setShowSplitLayoutMenu(false)}
+                                  className="p-0.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800 cursor-pointer"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setTerminalSplitDirection('none');
+                                    setShowSplitLayoutMenu(false);
+                                  }}
+                                  className={`px-2.5 py-1 rounded border text-[11px] font-mono cursor-pointer transition-colors ${
+                                    effectiveSplitDirection === 'none'
+                                      ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                      : 'bg-white dark:bg-black text-black dark:text-white border-neutral-300 dark:border-neutral-700 hover:border-blue-500'
+                                  }`}
+                                >
+                                  Single
+                                </button>
+                                {(
+                                  [
+                                    { mode: 'horizontal', label: 'Horizontal (H)' },
+                                    { mode: 'vertical', label: 'Vertical (V)' },
+                                    { mode: 'grid', label: 'Grid' },
+                                  ] as const
+                                ).map((opt) => (
+                                  <button
+                                    key={opt.mode}
+                                    type="button"
+                                    disabled={!hasMultipleTerminals}
+                                    onClick={() => {
+                                      handleToggleSplitTerminal(opt.mode);
+                                      setShowSplitLayoutMenu(false);
+                                    }}
+                                    className={`px-2.5 py-1 rounded border text-[11px] font-mono transition-colors ${
+                                      !hasMultipleTerminals
+                                        ? 'opacity-40 cursor-not-allowed bg-white dark:bg-black text-black dark:text-white border-neutral-300 dark:border-neutral-800'
+                                        : effectiveSplitDirection === opt.mode
+                                        ? 'bg-blue-600 text-white border-blue-600 font-semibold cursor-pointer'
+                                        : 'bg-white dark:bg-black text-black dark:text-white border-neutral-300 dark:border-neutral-700 hover:border-blue-500 cursor-pointer'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Inline Push-Down Tools Drawer (History & Bookmarks, Macros & Themes) */}
+                          {showTerminalToolsMenu && (
+                            <div className="p-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                              <button
+                                type="button"
                                 onClick={() => {
                                   setShowTerminalHistoryPanel((prev) => {
                                     const next = !prev;
                                     if (next) setShowTerminalSettings(false);
                                     return next;
                                   });
+                                  setShowTerminalToolsMenu(false);
                                 }}
-                                className={`px-1.5 py-0.5 rounded text-[11px] font-mono border flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+                                className={`px-2 py-1 rounded border flex items-center gap-1 cursor-pointer transition-colors ${
                                   showTerminalHistoryPanel
                                     ? 'bg-blue-600 text-white border-blue-600 font-semibold'
-                                    : 'border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-blue-500'
+                                    : 'bg-white dark:bg-black text-black dark:text-white border-neutral-300 dark:border-neutral-700 hover:border-blue-500'
                                 }`}
                               >
                                 <Bookmark
@@ -8762,88 +9815,32 @@ export default function App() {
                                       : ''
                                   }`}
                                 />
-                                <span className="tabular-nums">
-                                  {bookmarkedTerminalCommands.length}
+                                <span>History &amp; Bookmarks</span>
+                                <span className="tabular-nums opacity-75">
+                                  ({bookmarkedTerminalCommands.length})
                                 </span>
                               </button>
-
-                              {/* Terminal Settings Toggle (Macros & Appearance Color Schemes) */}
                               <button
                                 type="button"
-                                title="Terminal Settings (Macros & ANSI Color Schemes)"
                                 onClick={() => {
                                   setShowTerminalSettings((prev) => {
                                     const next = !prev;
                                     if (next) setShowTerminalHistoryPanel(false);
                                     return next;
                                   });
+                                  setShowTerminalToolsMenu(false);
                                 }}
-                                className={`p-1 rounded border shrink-0 cursor-pointer ${
+                                className={`px-2 py-1 rounded border flex items-center gap-1 cursor-pointer transition-colors ${
                                   showTerminalSettings
-                                    ? 'bg-blue-600 text-white border-blue-600'
-                                    : 'border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white'
+                                    ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                    : 'bg-white dark:bg-black text-black dark:text-white border-neutral-300 dark:border-neutral-700 hover:border-blue-500'
                                 }`}
                               >
                                 <SlidersHorizontal className="w-3 h-3" />
+                                <span>Macros &amp; Themes</span>
                               </button>
                             </div>
-
-                            {/* Vertical Split Controls: Two Separate Triggers (1: Terminal Instance Holder, 2: Build/Logs Holder) */}
-                            {effectiveSplitDirection === 'vertical' && (
-                              <div className="flex items-center gap-1 shrink-0">
-                                {/* Trigger 1: Split Terminal Instance Holder (interchange between existing terminals e.g. t2, t3) */}
-                                <button
-                                  type="button"
-                                  aria-expanded={showSecondaryInstanceDropdown}
-                                  onClick={() => {
-                                    handleFocusTerminalInstance(secondaryPaneInstance.id, false);
-                                    setShowSecondaryInstanceDropdown((prev) => !prev);
-                                    setShowSecondarySubTabDropdown(false);
-                                    setShowPrimaryInstanceDropdown(false);
-                                    setShowSubTabDropdown(false);
-                                    setShowTerminalsDropdown(false);
-                                  }}
-                                  className={`px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border font-semibold shrink-0 cursor-pointer ${
-                                    showSecondaryInstanceDropdown
-                                      ? 'bg-blue-600 text-white border-blue-600'
-                                      : 'bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white'
-                                  }`}
-                                >
-                                  <span>{secondaryTermDisplay}</span>
-                                  <ChevronDown className="w-3 h-3 shrink-0" />
-                                </button>
-
-                                {/* Trigger 2: Split Build / Logs Holder (interchange between Build and Logs) */}
-                                <button
-                                  type="button"
-                                  aria-expanded={showSecondarySubTabDropdown}
-                                  onClick={() => {
-                                    handleFocusTerminalInstance(secondaryPaneInstance.id, false);
-                                    setShowSecondarySubTabDropdown((prev) => !prev);
-                                    setShowSecondaryInstanceDropdown(false);
-                                    setShowPrimaryInstanceDropdown(false);
-                                    setShowSubTabDropdown(false);
-                                    setShowTerminalsDropdown(false);
-                                  }}
-                                  className={`px-1.5 py-0.5 rounded text-[11px] font-mono flex items-center gap-1 border font-semibold shrink-0 cursor-pointer ${
-                                    showSecondarySubTabDropdown
-                                      ? 'bg-blue-600 text-white border-blue-600'
-                                      : 'bg-neutral-900 text-white dark:bg-white dark:text-black border-neutral-900 dark:border-white'
-                                  }`}
-                                >
-                                  <span
-                                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                      secondaryPaneSession.isRunning
-                                        ? 'bg-amber-400 animate-pulse'
-                                        : 'bg-emerald-500'
-                                    }`}
-                                  />
-                                  <span>{secondarySubDisplay}</span>
-                                  <ChevronDown className="w-3 h-3 shrink-0" />
-                                </button>
-                              </div>
-                            )}
-                          </div>
+                          )}
 
                           {/* Inline Push-Down Selectors for Row 2 Controls (Zero clipping or overlap) */}
                           {showPrimaryInstanceDropdown && effectiveSplitDirection !== 'none' && (
@@ -9051,51 +10048,6 @@ export default function App() {
                               </div>
                             </div>
                           )}
-
-                          {/* Filter Logs & Clear Terminal Row (clears both Build and Logs on the active terminal) */}
-                          <div className="flex flex-wrap items-center justify-end gap-1.5">
-                            <div className="relative flex-1 sm:w-40 min-w-[120px] max-w-[190px]">
-                              <Search className="w-3 h-3 text-neutral-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
-                              <input
-                                type="text"
-                                value={terminalLogFilter}
-                                onChange={(e) => setTerminalLogFilter(e.target.value)}
-                                placeholder="Filter logs..."
-                                aria-label="Filter terminal logs by keyword"
-                                className="w-full pl-6 pr-5 py-0.5 text-[11px] font-mono rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
-                              />
-                              {terminalLogFilter && (
-                                <button
-                                  type="button"
-                                  onClick={() => setTerminalLogFilter('')}
-                                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-black dark:hover:text-white cursor-pointer"
-                                >
-                                  <X className="w-2.5 h-2.5" />
-                                </button>
-                              )}
-                            </div>
-
-                            <button
-                              type="button"
-                              title={`Download current ${activeTerminalSession.label} session log output on ${activeTerminalInstance.name} as a raw text file (.txt)`}
-                              onClick={() =>
-                                handleDownloadTerminalSessionLogs(activeTerminalInstance.id)
-                              }
-                              className="px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white hover:border-neutral-400 dark:hover:border-neutral-500 flex items-center gap-1 shrink-0 cursor-pointer"
-                            >
-                              <Download className="w-3 h-3" />
-                              <span>Download</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              title={`Clear all Build and Logs output on ${activeTerminalInstance.name}`}
-                              onClick={() => handleClearActiveTerminal(activeTerminalInstance.id)}
-                              className="px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black text-black dark:text-white shrink-0 cursor-pointer"
-                            >
-                              Clear Terminal
-                            </button>
-                          </div>
                         </div>
                       );
                     })()}
@@ -9247,8 +10199,7 @@ export default function App() {
                                       onClick={() =>
                                         handleRunCodespaceCommand(
                                           cmd,
-                                          activeTerminalInstance.id,
-                                          activeTerminalInstance.activeSubTab
+                                          activeTerminalInstance.id
                                         )
                                       }
                                       className="px-1.5 py-0.5 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-[10px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
@@ -9371,8 +10322,7 @@ export default function App() {
                                       onClick={() =>
                                         handleRunCodespaceCommand(
                                           macro.command,
-                                          activeTerminalInstance.id,
-                                          activeTerminalInstance.activeSubTab
+                                          activeTerminalInstance.id
                                         )
                                       }
                                       className="px-1.5 py-0.5 rounded bg-blue-600 text-white text-[10px] cursor-pointer"
@@ -9485,26 +10435,28 @@ export default function App() {
                         const isPrimaryCopied = copiedTerminalLogs && copiedTerminalPaneId === `primary-${primaryPaneInstance.id}`;
                         return (
                         <div className={`relative min-w-0 ${customStyle ? 'h-full' : ''}`}>
-                          <button
-                            type="button"
-                            aria-label="Copy terminal logs"
-                            title={isPrimaryCopied ? 'Copied!' : 'Copy all terminal log output'}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleCopyTerminalLogs(primaryPaneInstance.id, `primary-${primaryPaneInstance.id}`);
-                            }}
-                            className={`absolute right-2.5 top-2 z-20 p-1.5 rounded border transition-colors cursor-pointer ${
-                              terminalOutputTheme === 'dark'
-                                ? 'border-neutral-800 bg-black/80 text-neutral-400 hover:text-white hover:border-neutral-600'
-                                : 'border-neutral-200 bg-white/85 text-neutral-500 hover:text-black hover:border-neutral-400'
-                            }`}
-                          >
-                            {isPrimaryCopied ? (
-                              <Check className="w-3.5 h-3.5 text-emerald-500" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
-                            )}
-                          </button>
+                          {(primaryPaneSession.logs.length > 0 || terminalInput.trim().length > 0) && (
+                            <button
+                              type="button"
+                              aria-label="Copy terminal logs"
+                              title={isPrimaryCopied ? 'Copied!' : 'Copy all terminal log output'}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleCopyTerminalLogs(primaryPaneInstance.id, `primary-${primaryPaneInstance.id}`);
+                              }}
+                              className={`absolute right-2.5 top-2 z-20 p-1.5 rounded border transition-colors cursor-pointer ${
+                                terminalOutputTheme === 'dark'
+                                  ? 'border-neutral-800 bg-black/80 text-neutral-400 hover:text-white hover:border-neutral-600'
+                                  : 'border-neutral-200 bg-white/85 text-neutral-500 hover:text-black hover:border-neutral-400'
+                              }`}
+                            >
+                              {isPrimaryCopied ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
                           <div
                             ref={terminalLogContainerRef}
                             onClick={() => handleFocusTerminalInstance(primaryPaneInstance.id, true)}
@@ -9562,12 +10514,17 @@ export default function App() {
                                     No lines matching &quot;{rawFilter}&quot; in {primaryPaneSession.label}.
                                   </div>
                                 ) : (
-                                  filteredEntries.map((entry) => {
-                                    // eslint-disable-next-line no-control-regex
-                                    const plainLine = entry.text.replace(/\x1b\[[0-9;]*m/g, '');
-                                    const isErrorEntry = /\b(err|error|fail|failed|fatal|exception)\b/i.test(
-                                      plainLine
+                                  (() => {
+                                    const primaryIsHtmlDoc = isLikelyHtmlPayloadBlock(
+                                      primaryPaneSession.logs.join('\n')
                                     );
+                                    return filteredEntries.map((entry) => {
+                                      // eslint-disable-next-line no-control-regex
+                                      const plainLine = entry.text.replace(/\x1b\[[0-9;]*m/g, '');
+                                      const isErrorEntry = isGenuineTerminalErrorLine(
+                                        plainLine,
+                                        primaryIsHtmlDoc
+                                      );
                                     const isSelectedLine =
                                       selectedTerminalLogLine?.instanceId ===
                                         primaryPaneInstance.id &&
@@ -9629,7 +10586,8 @@ export default function App() {
                                         </div>
                                       </div>
                                     );
-                                  })
+                                  });
+                                  })()
                                 )}
                               </>
                             );
@@ -9641,28 +10599,33 @@ export default function App() {
 
                       function renderSecondaryPaneLog(customStyle?: React.CSSProperties) {
                         const isSecondaryCopied = copiedTerminalLogs && copiedTerminalPaneId === `secondary-${secondaryPaneInstance.id}`;
+                        const secondaryHasContent =
+                          secondaryPaneSession.logs.length > 0 ||
+                          secondaryPaneSession.input.trim().length > 0;
                         return (
                         <div className={`relative min-w-0 ${customStyle ? 'h-full' : ''}`}>
-                          <button
-                            type="button"
-                            aria-label="Copy terminal logs"
-                            title={isSecondaryCopied ? 'Copied!' : 'Copy all terminal log output'}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleCopyTerminalLogs(secondaryPaneInstance.id, `secondary-${secondaryPaneInstance.id}`);
-                            }}
-                            className={`absolute right-2.5 top-2 z-20 p-1.5 rounded border transition-colors cursor-pointer ${
-                              terminalOutputTheme === 'dark'
-                                ? 'border-neutral-800 bg-black/80 text-neutral-400 hover:text-white hover:border-neutral-600'
-                                : 'border-neutral-200 bg-white/85 text-neutral-500 hover:text-black hover:border-neutral-400'
-                            }`}
-                          >
-                            {isSecondaryCopied ? (
-                              <Check className="w-3.5 h-3.5 text-emerald-500" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
-                            )}
-                          </button>
+                          {secondaryHasContent && (
+                            <button
+                              type="button"
+                              aria-label="Copy terminal logs"
+                              title={isSecondaryCopied ? 'Copied!' : 'Copy all terminal log output'}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleCopyTerminalLogs(secondaryPaneInstance.id, `secondary-${secondaryPaneInstance.id}`);
+                              }}
+                              className={`absolute right-2.5 top-2 z-20 p-1.5 rounded border transition-colors cursor-pointer ${
+                                terminalOutputTheme === 'dark'
+                                  ? 'border-neutral-800 bg-black/80 text-neutral-400 hover:text-white hover:border-neutral-600'
+                                  : 'border-neutral-200 bg-white/85 text-neutral-500 hover:text-black hover:border-neutral-400'
+                              }`}
+                            >
+                              {isSecondaryCopied ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
                           <div
                             ref={secondaryTerminalLogContainerRef}
                             onClick={() => handleFocusTerminalInstance(secondaryPaneInstance.id, true)}
@@ -9693,6 +10656,9 @@ export default function App() {
                                     .includes(filterKeyword)
                                 )
                               : allEntries;
+                            const secondaryIsHtmlDoc = isLikelyHtmlPayloadBlock(
+                              secondaryPaneSession.logs.join('\n')
+                            );
 
                             return (
                               <>
@@ -9704,8 +10670,9 @@ export default function App() {
                                 {filteredEntries.map((entry) => {
                                   // eslint-disable-next-line no-control-regex
                                   const plainLine = entry.text.replace(/\x1b\[[0-9;]*m/g, '');
-                                  const isErrorEntry = /\b(err|error|fail|failed|fatal|exception)\b/i.test(
-                                    plainLine
+                                  const isErrorEntry = isGenuineTerminalErrorLine(
+                                    plainLine,
+                                    secondaryIsHtmlDoc
                                   );
                                   const isSelectedLine =
                                     selectedTerminalLogLine?.instanceId ===
@@ -10320,8 +11287,7 @@ export default function App() {
                               onClick={() =>
                                 handleRunCodespaceCommand(
                                   cmd,
-                                  activeTerminalInstance.id,
-                                  activeTerminalInstance.activeSubTab
+                                  activeTerminalInstance.id
                                 )
                               }
                               className="px-2 py-0.5 text-[11px] font-mono text-[#1f2328] dark:text-[#e6edf3] hover:bg-blue-600 hover:text-white disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
@@ -10398,8 +11364,7 @@ export default function App() {
                         if (terminalInput.trim()) {
                           handleRunCodespaceCommand(
                             terminalInput,
-                            activeTerminalInstance.id,
-                            activeTerminalInstance.activeSubTab
+                            activeTerminalInstance.id
                           );
                         }
                       }}
@@ -11261,7 +12226,7 @@ export default function App() {
                         type="text"
                         value={bugTargetUrl}
                         onChange={(e) => setBugTargetUrl(e.target.value)}
-                        placeholder="https://eos.stegverse.org/anchor/test"
+                        placeholder="https://api.example.com/health"
                         className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
                       />
                     </div>
@@ -11292,7 +12257,7 @@ export default function App() {
                       type="text"
                       value={bugVerificationCommand}
                       onChange={(e) => setBugVerificationCommand(e.target.value)}
-                      placeholder='curl -i -A "anchor-test-client/1.0" https://eos.stegverse.org/anchor/test'
+                      placeholder="curl -i https://api.example.com/health"
                       className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
                     />
                   </div>
@@ -11310,7 +12275,7 @@ export default function App() {
                         type="text"
                         value={bugTargetUrl}
                         onChange={(e) => setBugTargetUrl(e.target.value)}
-                        placeholder="https://eos.stegverse.org/anchor/test"
+                        placeholder="https://api.example.com/health"
                         className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
                       />
                     </div>
@@ -11355,7 +12320,7 @@ export default function App() {
                         type="text"
                         value={bugVerificationCommand}
                         onChange={(e) => setBugVerificationCommand(e.target.value)}
-                        placeholder="security audit https://eos.stegverse.org/anchor/test"
+                        placeholder="security audit https://api.example.com/health"
                         className="w-full rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] px-2.5 py-1.5 text-[#1f2328] dark:text-[#e6edf3] font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
                       />
                     </div>

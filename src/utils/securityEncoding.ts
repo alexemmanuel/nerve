@@ -199,3 +199,29 @@ export function hydratePersistedApiKeys(): PersistedApiKeys {
     testApiKey: getPersistedApiKey('test', DEFAULT_TEST_API_KEY),
   };
 }
+
+/**
+ * Resolves the active Live or Test API key from localStorage for client API requests.
+ */
+export function getActiveClientApiKey(preferredEnv?: 'live' | 'test'): string {
+  try {
+    let resolvedEnv: 'live' | 'test' = preferredEnv || 'live';
+    if (!preferredEnv) {
+      const rawState = localStorage.getItem('nerve_workspace_persistent_state_v1');
+      if (rawState) {
+        const parsed = JSON.parse(rawState);
+        if (parsed?.keyEnvironment === 'test') {
+          resolvedEnv = 'test';
+        }
+      }
+    }
+    const candidate = getPersistedApiKey(
+      resolvedEnv,
+      resolvedEnv === 'test' ? DEFAULT_TEST_API_KEY : DEFAULT_LIVE_API_KEY
+    );
+    return candidate || (resolvedEnv === 'test' ? DEFAULT_TEST_API_KEY : DEFAULT_LIVE_API_KEY);
+  } catch {
+    return preferredEnv === 'test' ? DEFAULT_TEST_API_KEY : DEFAULT_LIVE_API_KEY;
+  }
+}
+

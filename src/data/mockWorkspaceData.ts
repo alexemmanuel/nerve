@@ -667,7 +667,7 @@ export async function closeOrExitChannel(
     id: 'health-gemini-probe-sdk',
     platformName: 'Runtime & Live Gemini Probe SDK',
     category: 'Vercel Serverless & Gemini AQ. Health Check',
-    targetUseCase: 'Verifies Vercel serverless runtime, v1.8.0 engine status, nervep2p@gmail.com integration profile, and live gemini-4-hydrogen AQ. API key connectivity',
+    targetUseCase: 'Verifies Vercel serverless runtime, v2.0.0 engine status, nervep2p@gmail.com integration profile, and live gemini-4-hydrogen AQ. API key connectivity',
     protocolEndpoint: 'GET /api/v1/health · GET /api/v1/health?probe=gemini · scopes: health.gemini_probe, runtime.vercel_serverless',
     language: 'TypeScript',
     architectureNotes: 'Zero-secret health verification safe for uptime monitors, custom domains, and post-deploy checks.',
@@ -677,7 +677,7 @@ export async function closeOrExitChannel(
     headers: { "X-Integrator-Email": "nervep2p@gmail.com" },
   });
   return await res.json();
-  // { ok: true, engineVersion: "1.8.0", contactEmail: "nervep2p@gmail.com",
+  // { ok: true, engineVersion: "2.0.0", contactEmail: "nervep2p@gmail.com",
   //   runtime: "vercel-serverless", geminiKeyConfigured: true, geminiKeyPrefix: "AQ.",
   //   geminiLiveProbe: { active: true, model: "gemini-4-hydrogen", status: "ACTIVE" } }
 }`,
@@ -738,6 +738,66 @@ export async function closeOrExitChannel(
     profileSync: await profileRes.json(),
     navigationMenu: await menuRes.json(),
     workflowControl: await workflowRes.json(),
+  };
+}`,
+  },
+  {
+    id: 'display-board-analyzer-sdk',
+    platformName: 'Display Board & Output Analyzer SDK',
+    category: 'Chambered Workflows, Accordion Runs & Tag Routing',
+    targetUseCase: 'Drives output_analyzer tag classification (Fetch, Test, Build, Debug, Anchor, Audit, Run), display_board br split/restore & accordion runs inside silent top/bottom inlet chambers, icon-only Full Display/Copy/Download controls, and integration_sync parity',
+    protocolEndpoint: 'POST /api/v1/engine/call · scopes: codespaces.display_board_accordion, codespaces.display_board_inlet_chambers, codespaces.display_board_full_expand, codespaces.display_board_restore',
+    language: 'TypeScript',
+    architectureNotes: 'Works identically with Live (nrve_live_*) and Test (nrve_test_*) keys. Reflects accordion run collapse with far-right chevron arrows, silent top/bottom inlet chambers without entry counters, full-display expand toggle, and br pre-split workflow restoration.',
+    codeSnippet: `export async function invokeDisplayBoardAndAnalyzer(
+  apiKey: string, // nrve_live_... or nrve_test_...
+  command = "curl -i https://api.example.com/health"
+) {
+  const headers = {
+    "Content-Type": "application/json",
+    "Authorization": \`Bearer \${apiKey}\`,
+  };
+
+  const [analyzerRes, boardRes, syncRes] = await Promise.all([
+    fetch("https://your-domain.com/api/v1/engine/call", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        engine: "output_analyzer",
+        action: "execute",
+        payload: { command, exitCode: 0 },
+      }),
+    }),
+    fetch("https://your-domain.com/api/v1/engine/call", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        engine: "display_board",
+        action: "execute",
+        payload: {
+          mode: "split",
+          rotateSwap: false,
+          accordionCollapse: true,
+          silentInletChambers: true,
+          fullDisplayToggle: true,
+        },
+      }),
+    }),
+    fetch("https://your-domain.com/api/v1/engine/call", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        engine: "integration_sync",
+        action: "execute",
+        payload: { syncTerminal: true },
+      }),
+    }),
+  ]);
+
+  return {
+    analyzer: await analyzerRes.json(),
+    displayBoard: await boardRes.json(),
+    integrationSync: await syncRes.json(),
   };
 }`,
   },

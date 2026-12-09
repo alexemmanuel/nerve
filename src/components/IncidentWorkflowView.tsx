@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { getActiveClientApiKey } from '../utils/securityEncoding';
 import * as d3 from 'd3';
 import {
   CheckCircle2,
@@ -394,7 +395,10 @@ export const IncidentWorkflowView: React.FC<IncidentWorkflowViewProps> = ({
             : `${activeReport.repo}#${activeReport.branch}/${activeReport.filePath}:L${activeReport.lineNumber}`;
         const res = await fetch('/api/v1/copilot/collaborate', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${getActiveClientApiKey()}`,
+          },
           signal: controller.signal,
           body: JSON.stringify({
             prompt: `Analyze incident ${activeReport.ticketId} (${activeReport.summary}) on ${targetContext}. Explain the root cause from the logs/output and suggest a concrete fix or security hardening patch.`,

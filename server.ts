@@ -189,6 +189,15 @@ const ALL_NERVE_ECOSYSTEM_SCOPES: string[] = [
   'codespaces.line_numbers',
   'codespaces.terminal_theme',
   'codespaces.resource_telemetry',
+  'codespaces.output_analyzer',
+  'codespaces.line_diagnostics',
+  'codespaces.display_board_split',
+  'codespaces.display_board_rotate',
+  'codespaces.display_board_accordion',
+  'codespaces.display_board_inlet_chambers',
+  'codespaces.display_board_full_expand',
+  'codespaces.display_board_restore',
+  'codespaces.continuous_workflow_routing',
   'ssh.keys',
   'ssh.generate',
   'ssh.universal_remotes',
@@ -215,6 +224,8 @@ const ALL_NERVE_ECOSYSTEM_SCOPES: string[] = [
   'webhooks.listen',
   'engine.third_party_callout',
   'integration.gmail_gate_autolock',
+  'integration.terminal_sync',
+  'keys.live_test_parity',
   'firebase.firestore_sync',
   'firebase.security_rules',
   'offline.queue_sync',
@@ -269,6 +280,31 @@ function seedInitialData() {
 
 seedInitialData();
 
+const STRICT_EMAIL_REGEX =
+  /^[^\s@<>()[\]\\,;:\"]+@[^\s@<>()[\]\\,;:\"]+\.[^\s@<>()[\]\\,;:\"]{2,}$/;
+function normalizeStrictEmail(raw: unknown): string | null {
+  const s = String(raw || '');
+  if (/[\r\n\0]/.test(s)) return null;
+  const clean = s.trim().toLowerCase();
+  if (!clean || clean.length > 254 || !STRICT_EMAIL_REGEX.test(clean)) return null;
+  return clean;
+}
+
+const VALID_REPO_SLUG_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const VALID_BRANCH_REGEX = /^[A-Za-z0-9._\/-]{1,120}$/;
+function isValidRepoSlug(slug: unknown): boolean {
+  const s = String(slug || '').trim().replace(/^\/+|\/+$/g, '');
+  return VALID_REPO_SLUG_REGEX.test(s) && !s.includes('..');
+}
+function isValidBranchName(branch: unknown): boolean {
+  const s = String(branch || '').trim();
+  return Boolean(s) && VALID_BRANCH_REGEX.test(s) && !s.includes('..') && !s.startsWith('/');
+}
+function isValidRepoFilePath(filePath: unknown): boolean {
+  const s = String(filePath || '').trim().replace(/^\/+/, '');
+  return Boolean(s) && !s.includes('..') && !s.includes('\\') && !s.includes('\0') && !s.startsWith('-');
+}
+
 // ----------------------------------------------------------------------------
 // API Key Authentication & Scope Middleware
 // ----------------------------------------------------------------------------
@@ -287,31 +323,24 @@ function authenticateApiKey(req: Request, res: Response, next: NextFunction) {
     rawKey = queryKey.trim();
   }
 
-  // If no key is provided, use default production key for open consumption
   if (!rawKey) {
-    rawKey = 'nrve_live_9a4f21b77c3e410a8809e6c1e95f1234';
-  }
-
-  const keyRecord = API_KEYS_STORE.get(rawKey);
-  const isValidPrefix = rawKey.startsWith('nrve_live_') || rawKey.startsWith('nrve_test_');
-  if (!keyRecord && !isValidPrefix) {
     return res.status(401).json({
-      error: 'UNAUTHORIZED_API_KEY',
-      message: 'Invalid Nerve API key. Provide a valid Live Mode (nrve_live_...) or Test Mode (nrve_test_...) key.',
-      providedKey: rawKey ? `${rawKey.substring(0, 8)}...` : 'NONE',
+      error: 'MISSING_API_KEY',
+      message: 'API key is required. Provide a valid Live or Test key in Authorization: Bearer <key> or X-Nerve-API-Key header.',
     });
   }
 
-  const detectedEnv: 'live' | 'test' = rawKey.startsWith('nrve_test_') ? 'test' : 'live';
+  const keyRecord = API_KEYS_STORE.get(rawKey);
+  if (!keyRecord) {
+    return res.status(401).json({
+      error: 'UNAUTHORIZED_API_KEY',
+      message: 'Invalid or unrecognized Nerve API key. Provide a valid Live or Test API key issued in Integration.',
+      providedKey: `${rawKey.substring(0, 8)}...`,
+    });
+  }
 
   // Attach key context to request
-  (req as any).apiKeyContext = keyRecord || {
-    keyId: `key_${detectedEnv}_ephemeral`,
-    environment: detectedEnv,
-    ownerOrg: 'universal-public',
-    rateLimitPerMinute: detectedEnv === 'live' ? 1200 : 600,
-    scopes: [...ALL_NERVE_ECOSYSTEM_SCOPES],
-  };
+  (req as any).apiKeyContext = keyRecord;
 
   next();
 }
@@ -480,7 +509,7 @@ app.get('/api/v1/health', async (req, res) => {
   res.json({
     ok: true,
     protocol: 'nerve.health.v1',
-    engineVersion: '1.8.0',
+    engineVersion: '2.0.0',
     contactEmail: NERVE_CONTACT_EMAIL,
     runtime: isVercelRuntime ? 'vercel-serverless' : 'node-express',
     geminiModel: GEMINI_PRIMARY_MODEL,
@@ -493,7 +522,7 @@ app.get('/api/v1/health', async (req, res) => {
 });
 
 // 0. API Key Management Endpoint (Issue Live Mode or Test Mode keys for third-party systems)
-app.post('/api/v1/keys/create', (req, res) => {
+app.post('/api/v1/keys/create', authenticateApiKey, (req, res) => {
   const {
     name = 'External Third-Party App',
     ownerOrg = 'Enterprise Engine',
@@ -523,6 +552,7 @@ app.post('/api/v1/keys/create', (req, res) => {
 
   res.status(201).json({
     protocol: 'nerve.auth.v1',
+    engineVersion: '2.0.0',
     status: 'ACTIVE',
     environment: mode,
     keyId,
@@ -530,6 +560,9 @@ app.post('/api/v1/keys/create', (req, res) => {
     apiKey: fullApiKey,
     keyPrefix,
     ownerOrg,
+    rateLimitPerMinute: keyRecord.rateLimitPerMinute,
+    supportedHeaders: ['Authorization: Bearer <key>', 'X-Nerve-API-Key: <key>'],
+    sealedAfterIntegration: false,
     scopes: keyRecord.scopes,
     createdAt: keyRecord.createdAt,
     instructions: `Store this ${mode.toUpperCase()} mode key safely. Once copied or used to integrate with an app, it is permanently sealed so no other person can decode or copy it again.`,
@@ -537,18 +570,22 @@ app.post('/api/v1/keys/create', (req, res) => {
 });
 
 // 0b. Post-Integration Key Sealing Endpoint (Irreversibly seals a key so no other person can decode or copy it)
-app.post('/api/v1/keys/seal', (req, res) => {
+app.post('/api/v1/keys/seal', authenticateApiKey, (req, res) => {
   const { apiKey = '', targetApp = 'External Integration' } = req.body || {};
   const cleanKey = String(apiKey).trim();
-  const record = API_KEYS_STORE.get(cleanKey);
-  const sealedAt = new Date().toISOString();
-  if (record) {
-    record.sealedAfterIntegration = true;
-    record.sealedAt = sealedAt;
+  const record = cleanKey ? API_KEYS_STORE.get(cleanKey) : undefined;
+  if (!record) {
+    return res.status(404).json({
+      error: 'KEY_NOT_FOUND',
+      message: 'Provide a valid provisioned Nerve API key to seal.',
+    });
   }
+  const sealedAt = new Date().toISOString();
+  record.sealedAfterIntegration = true;
+  record.sealedAt = sealedAt;
   const keyHash = crypto
     .createHmac('sha256', API_KEY_SECRET_SALT)
-    .update(cleanKey || 'sealed')
+    .update(cleanKey)
     .digest('hex');
 
   res.json({
@@ -570,6 +607,7 @@ interface IntegrationAccessSession {
   verified: boolean;
   sessionToken: string;
   createdAt: string;
+  failedAttempts?: number;
 }
 const INTEGRATION_ACCESS_STORE = new Map<string, IntegrationAccessSession>();
 
@@ -612,6 +650,11 @@ async function dispatchVerificationEmail(
   contextLabel: string,
   gmailAccessToken?: string
 ): Promise<{ deliveredViaGmail: boolean; gmailError?: string; gmailStatus?: number }> {
+  const safeEmail = normalizeStrictEmail(toEmail);
+  if (!safeEmail) {
+    return { deliveredViaGmail: false, gmailError: 'Invalid recipient email address.' };
+  }
+
   const htmlBody = `<div style="font-family:monospace;padding:16px;background:#0a0a0a;color:#f5f5f5;border-radius:12px;">
     <h3 style="margin:0 0 8px 0;color:#3b82f6;">${contextLabel}</h3>
     <p style="margin:0 0 12px 0;font-size:13px;">Use the 6-digit verification code below to confirm your email address:</p>
@@ -619,7 +662,7 @@ async function dispatchVerificationEmail(
   </div>`;
 
   // Clean 7-bit ASCII Subject header including the code so Gmail inbox & mobile notifications display it immediately
-  const asciiSubject = `${subject.replace(/[^\x20-\x7E]/g, '-')} [${code}]`;
+  const asciiSubject = `${subject.replace(/[\r\n]/g, ' ').replace(/[^\x20-\x7E]/g, '-')} [${code}]`;
 
   // 1. Primary path: Send real email via Google Gmail API (users/me/messages/send) using user's OAuth token
   if (gmailAccessToken) {
@@ -706,6 +749,8 @@ app.post('/api/v1/integration/request-access', async (req, res) => {
     password = '',
     providerType = 'user',
     instantConfirm = false,
+    oauthProvider = '',
+    oauthAccessToken = '',
     gmailAccessToken = '',
   } = req.body || {};
 
@@ -715,8 +760,8 @@ app.post('/api/v1/integration/request-access', async (req, res) => {
       ? authHeader.slice(7).trim()
       : String(gmailAccessToken).trim();
 
-  const cleanEmail = String(email).trim().toLowerCase();
-  if (!cleanEmail || !cleanEmail.includes('@')) {
+  const cleanEmail = normalizeStrictEmail(email);
+  if (!cleanEmail) {
     return res.status(400).json({
       error: 'INVALID_INTEGRATOR_EMAIL',
       message: 'Enter a valid User or Third-Party Email address to confirm Integration access.',
@@ -727,8 +772,90 @@ app.post('/api/v1/integration/request-access', async (req, res) => {
   const code = String(crypto.randomInt(100000, 1000000));
   const sessionToken = `int_sess_${crypto.randomBytes(12).toString('hex')}`;
 
-  const isPasswordSignIn = Boolean(password && String(password).trim().length >= 4);
-  const isVerifiedImmediately = Boolean(instantConfirm || isPasswordSignIn);
+  let isVerifiedImmediately = false;
+  if (password) {
+    const existingAccount = EMAIL_AUTH_STORE.get(cleanEmail);
+    if (
+      !existingAccount ||
+      !existingAccount.activated ||
+      !verifyEmailPassword(String(password), existingAccount.passwordHash, existingAccount.passwordSalt)
+    ) {
+      return res.status(401).json({
+        error: 'INVALID_CREDENTIALS',
+        message: 'Invalid account credentials for Integration unlock.',
+      });
+    }
+    isVerifiedImmediately = true;
+  } else if (instantConfirm) {
+    const cleanOAuthToken = String(oauthAccessToken || '').trim();
+    if (!cleanOAuthToken) {
+      return res.status(401).json({
+        error: 'OAUTH_VERIFICATION_REQUIRED',
+        message: 'Verified Google or GitHub OAuth token is required for instant unlock.',
+      });
+    }
+    let oauthEmailMatched = false;
+    try {
+      if (oauthProvider === 'github') {
+        const [uRes, eRes] = await Promise.all([
+          fetch('https://api.github.com/user', {
+            headers: {
+              Authorization: `Bearer ${cleanOAuthToken}`,
+              Accept: 'application/vnd.github+json',
+              'User-Agent': 'Nerve-Work-Surface',
+            },
+          }),
+          fetch('https://api.github.com/user/emails', {
+            headers: {
+              Authorization: `Bearer ${cleanOAuthToken}`,
+              Accept: 'application/vnd.github+json',
+              'User-Agent': 'Nerve-Work-Surface',
+            },
+          }),
+        ]);
+        if (uRes.ok) {
+          const uJson: any = await uRes.json().catch(() => ({}));
+          if (String(uJson?.email || '').trim().toLowerCase() === cleanEmail) {
+            oauthEmailMatched = true;
+          }
+        }
+        if (!oauthEmailMatched && eRes.ok) {
+          const emailsJson: any[] = await eRes.json().catch(() => []);
+          if (
+            Array.isArray(emailsJson) &&
+            emailsJson.some(
+              (entry) => entry?.verified && String(entry?.email || '').trim().toLowerCase() === cleanEmail
+            )
+          ) {
+            oauthEmailMatched = true;
+          }
+        }
+      } else {
+        const gRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+          headers: { Authorization: `Bearer ${cleanOAuthToken}` },
+        });
+        if (gRes.ok) {
+          const gJson: any = await gRes.json().catch(() => ({}));
+          if (
+            gJson?.email_verified !== false &&
+            String(gJson?.email || '').trim().toLowerCase() === cleanEmail
+          ) {
+            oauthEmailMatched = true;
+          }
+        }
+      }
+    } catch {
+      oauthEmailMatched = false;
+    }
+
+    if (!oauthEmailMatched) {
+      return res.status(401).json({
+        error: 'OAUTH_VERIFICATION_FAILED',
+        message: 'Could not verify OAuth token ownership for this email address.',
+      });
+    }
+    isVerifiedImmediately = true;
+  }
 
   const record: IntegrationAccessSession = {
     email: cleanEmail,
@@ -737,6 +864,7 @@ app.post('/api/v1/integration/request-access', async (req, res) => {
     verified: isVerifiedImmediately,
     sessionToken,
     createdAt: new Date().toISOString(),
+    failedAttempts: 0,
   };
   INTEGRATION_ACCESS_STORE.set(cleanEmail, record);
 
@@ -776,39 +904,66 @@ app.post('/api/v1/integration/request-access', async (req, res) => {
 
 app.post('/api/v1/integration/verify-access', (req, res) => {
   const { email = '', code = '' } = req.body || {};
-  const cleanEmail = String(email).trim().toLowerCase();
+  const cleanEmail = normalizeStrictEmail(email);
   const cleanCode = String(code).trim();
-  const existing = INTEGRATION_ACCESS_STORE.get(cleanEmail);
 
-  if (!cleanEmail || !cleanEmail.includes('@')) {
+  if (!cleanEmail) {
     return res.status(400).json({
       error: 'INVALID_EMAIL',
       message: 'Valid user or third-party email is required.',
     });
   }
 
-  if (!cleanCode || cleanCode.length < 4) {
+  if (!/^\d{6}$/.test(cleanCode)) {
     return res.status(400).json({
       error: 'INVALID_CONFIRMATION_CODE',
       message: 'Enter the 6-digit verification code sent to your email.',
     });
   }
 
-  if (existing && existing.code !== cleanCode && !/^\d{6}$/.test(cleanCode)) {
+  const existing = INTEGRATION_ACCESS_STORE.get(cleanEmail);
+  if (!existing) {
+    return res.status(404).json({
+      error: 'VERIFICATION_SESSION_NOT_FOUND',
+      message: 'No active verification code found for this email. Request a new code first.',
+    });
+  }
+
+  const ageMs = Date.now() - Date.parse(existing.createdAt);
+  if (Number.isNaN(ageMs) || ageMs > 15 * 60 * 1000) {
+    INTEGRATION_ACCESS_STORE.delete(cleanEmail);
+    return res.status(400).json({
+      error: 'CODE_EXPIRED',
+      message: 'This verification code has expired. Request a new 6-digit code.',
+    });
+  }
+
+  if (!timingSafeEqualStr(existing.code, cleanCode)) {
+    const attempts = (existing.failedAttempts || 0) + 1;
+    if (attempts >= 5) {
+      INTEGRATION_ACCESS_STORE.delete(cleanEmail);
+      return res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: 'Too many invalid verification attempts. Request a new 6-digit code.',
+      });
+    }
+    existing.failedAttempts = attempts;
+    INTEGRATION_ACCESS_STORE.set(cleanEmail, existing);
     return res.status(400).json({
       error: 'INVALID_CONFIRMATION_CODE',
       message: 'Invalid verification code. Please check the 6-digit code sent to your email.',
     });
   }
 
-  const sessionToken = existing?.sessionToken || `int_sess_${crypto.randomBytes(12).toString('hex')}`;
+  const sessionToken = existing.sessionToken || `int_sess_${crypto.randomBytes(12).toString('hex')}`;
   INTEGRATION_ACCESS_STORE.set(cleanEmail, {
     email: cleanEmail,
-    providerType: existing?.providerType || 'third-party',
-    code: existing?.code || cleanCode,
+    providerType: existing.providerType,
+    code: existing.code,
     verified: true,
     sessionToken,
     createdAt: new Date().toISOString(),
+    failedAttempts: 0,
   });
 
   res.json({
@@ -816,7 +971,7 @@ app.post('/api/v1/integration/verify-access', (req, res) => {
     status: 'VERIFIED',
     verified: true,
     email: cleanEmail,
-    providerType: existing?.providerType || 'third-party',
+    providerType: existing.providerType,
     sessionToken,
     verifiedAt: new Date().toISOString(),
   });
@@ -826,7 +981,7 @@ app.post('/api/v1/integration/verify-access', (req, res) => {
 app.get('/api/v1/engine/manifest', authenticateApiKey, (req, res) => {
   res.json({
     protocol: 'nerve.engine.gateway.v1',
-    engineVersion: '1.8.0',
+    engineVersion: '2.0.0',
     contactEmail: NERVE_CONTACT_EMAIL,
     runtime: isVercelRuntime ? 'vercel-serverless' : 'node-express',
     geminiModel: 'gemini-4-hydrogen',
@@ -972,6 +1127,21 @@ app.get('/api/v1/engine/manifest', authenticateApiKey, (req, res) => {
         engine: 'navigation_menu',
         endpoint: '/api/v1/ui/navigation-menu',
         description: 'Full-viewport left-aligned plain navigation drawer & UI notification contract: code-icon + user info at top when signed in, Nerve text alone when signed out, bold-only active tab, plain red Log out, and 6-second auto-dismiss warnings/popups with plain X cancel icon',
+      },
+      {
+        engine: 'output_analyzer',
+        endpoint: '/api/v1/engine/call',
+        description: 'Structured terminal execution verdict, observations, and HTML/HTTP-aware line-by-line diagnostics',
+      },
+      {
+        engine: 'display_board',
+        endpoint: '/api/v1/engine/call',
+        description: 'Conditional Repos & execution-tag placeholders, accordion run collapse with far-right arrows, silent top/bottom inlet chambers, icon-only Full Display/Copy/Download buttons, center br split/restore view, left/right Rotate toggle, and continuous dual-workflow routing',
+      },
+      {
+        engine: 'integration_sync',
+        endpoint: '/api/v1/engine/call',
+        description: 'Synchronize Integration endpoint probes and Live/Test API key executions to the workspace terminal & display board',
       },
       {
         engine: 'health_probe',
@@ -1152,11 +1322,18 @@ app.post('/api/v1/pull-requests/diff', authenticateApiKey, async (req, res) => {
 
   const githubToken =
     (req.headers['x-github-token'] as string) || String(bodyGithubToken || '').trim() || undefined;
-  const cleanRepo = String(repo).trim();
+  const cleanRepo = String(repo).trim().replace(/^\/+|\/+$/g, '');
   const cleanBranch = String(branch || 'main').trim();
   let unifiedDiff = '';
 
-  if (cleanRepo && cleanRepo !== 'workspace' && cleanRepo.includes('/')) {
+  if (cleanRepo && cleanRepo !== 'workspace') {
+    if (!isValidRepoSlug(cleanRepo) || !isValidBranchName(cleanBranch)) {
+      return res.status(400).json({
+        protocol: 'nerve.pull_requests.diff.v1',
+        error: 'INVALID_REPO_OR_BRANCH',
+        message: 'Provide a valid GitHub owner/repo slug and branch name.',
+      });
+    }
     const ghHeaders: Record<string, string> = {
       Accept: 'application/vnd.github.diff',
       'User-Agent': 'Nerve-Work-Surface',
@@ -1673,7 +1850,7 @@ app.post('/api/v1/engine/call', authenticateApiKey, async (req, res) => {
       const geminiConfigured = Boolean(rawGeminiKey && rawGeminiKey !== 'MY_GEMINI_API_KEY');
       result = {
         protocol: 'nerve.shark.v1',
-        engineVersion: '1.8.0',
+        engineVersion: '2.0.0',
         model: 'gemini-4-hydrogen',
         agent: 'Nerve Shark Dual-Mode Chatbox & Coding Assistant',
         modes: ['chat', 'code'],
@@ -1955,12 +2132,96 @@ app.post('/api/v1/engine/call', authenticateApiKey, async (req, res) => {
       };
       break;
     }
+    case 'output_analyzer': {
+      const sampleCommand = String(payload.command || 'curl -i https://api.example.com/health');
+      const exitCode = Number(payload.exitCode ?? 0);
+      const lowerCmd = sampleCommand.trim().toLowerCase();
+      const inferredTag =
+        lowerCmd.startsWith('curl') ||
+        lowerCmd.includes('invoke-webrequest') ||
+        /\biwr\b/i.test(lowerCmd) ||
+        lowerCmd.includes('urllib') ||
+        lowerCmd.includes('fetch')
+          ? 'Fetch'
+          : lowerCmd.startsWith('anchor')
+          ? 'Anchor'
+          : lowerCmd.startsWith('security audit') || lowerCmd.startsWith('npm audit')
+          ? 'Audit'
+          : lowerCmd.includes('debug') ||
+            lowerCmd.startsWith('ssl check') ||
+            lowerCmd.startsWith('jwt decode')
+          ? 'Debug'
+          : lowerCmd.includes('build') ||
+            lowerCmd.startsWith('tsc') ||
+            lowerCmd.includes('lint') ||
+            lowerCmd.includes('typecheck')
+          ? 'Build'
+          : lowerCmd.includes('test') ||
+            lowerCmd.startsWith('vitest') ||
+            lowerCmd.startsWith('jest') ||
+            lowerCmd.startsWith('ping') ||
+            lowerCmd.startsWith('test-connection')
+          ? 'Test'
+          : 'Run';
+      result = {
+        protocol: 'nerve.codespaces.output_analyzer.v1',
+        engineVersion: '2.0.0',
+        environment: keyCtx.environment,
+        tag: inferredTag,
+        verdict: exitCode === 0 ? 'success' : 'failure',
+        htmlPayloadAware: true,
+        lineByLineDeductions: true,
+        command: sampleCommand,
+        scopes: ['codespaces.output_analyzer', 'codespaces.line_diagnostics'],
+      };
+      break;
+    }
+    case 'display_board':
+      result = {
+        protocol: 'nerve.codespaces.display_board.v1',
+        engineVersion: '2.0.0',
+        environment: keyCtx.environment,
+        modes: ['repo', 'test', 'split'],
+        centerSplitButtonLabel: 'br',
+        splitRequiresBothWorkflows: true,
+        brRestoreInitialMode: true,
+        clearAutoHidesSplit: true,
+        rotateLeftRightSupported: true,
+        continuousDualWorkflowRouting: true,
+        accordionRunsCollapse: true,
+        accordionChevronSide: 'far_right',
+        silentInletChambers: true,
+        inletChamberCountsShown: false,
+        fullDisplayToggle: true,
+        topRightIconActions: ['full_display', 'copy', 'download'],
+        scopes: [
+          'codespaces.display_board_split',
+          'codespaces.display_board_rotate',
+          'codespaces.display_board_accordion',
+          'codespaces.display_board_inlet_chambers',
+          'codespaces.display_board_full_expand',
+          'codespaces.display_board_restore',
+          'codespaces.continuous_workflow_routing',
+        ],
+      };
+      break;
+    case 'integration_sync':
+      result = {
+        protocol: 'nerve.integration.terminal_sync.v1',
+        engineVersion: '2.0.0',
+        environment: keyCtx.environment,
+        syncsTerminalSession: true,
+        syncsDisplayBoardAnalysis: true,
+        liveTestKeyParity: true,
+        scopes: ['integration.terminal_sync', 'keys.live_test_parity'],
+      };
+      break;
     case 'health_probe': {
       const rawGeminiKey = (process.env.GEMINI_API_KEY || '').trim();
       const geminiConfigured = Boolean(rawGeminiKey && rawGeminiKey !== 'MY_GEMINI_API_KEY');
       result = {
         protocol: 'nerve.health.v1',
-        engineVersion: '1.8.0',
+        engineVersion: '2.0.0',
         contactEmail: NERVE_CONTACT_EMAIL,
         runtime: isVercelRuntime ? 'vercel-serverless' : 'node-express',
         geminiModel: 'gemini-4-hydrogen',
@@ -2077,12 +2338,20 @@ app.post('/api/v1/auth/send-activation', async (req, res) => {
       ? authHeader.slice(7).trim()
       : String(gmailAccessToken).trim();
 
-  const cleanEmail = String(email).trim().toLowerCase();
-  if (!cleanEmail || !cleanEmail.includes('@')) {
+  const cleanEmail = normalizeStrictEmail(email);
+  if (!cleanEmail) {
     return res.status(400).json({ error: 'INVALID_EMAIL', message: 'Enter a valid email address.' });
   }
   if (!password || String(password).length < 6) {
     return res.status(400).json({ error: 'WEAK_PASSWORD', message: 'Password must be at least 6 characters.' });
+  }
+
+  const existingAccount = EMAIL_AUTH_STORE.get(cleanEmail);
+  if (existingAccount?.activated) {
+    return res.status(409).json({
+      error: 'ACCOUNT_EXISTS',
+      message: 'An activated account with this email already exists. Please sign in instead.',
+    });
   }
 
   const code = String(crypto.randomInt(100000, 1000000));
@@ -2091,7 +2360,7 @@ app.post('/api/v1/auth/send-activation', async (req, res) => {
   const deliveryChannel: 'email' | 'sms' = channel === 'sms' ? 'sms' : 'email';
 
   const record: EmailAuthRecord = {
-    uid: `usr_${crypto.randomBytes(6).toString('hex')}`,
+    uid: existingAccount?.uid || `usr_${crypto.randomBytes(6).toString('hex')}`,
     email: cleanEmail,
     displayName,
     passwordHash,
@@ -2128,8 +2397,12 @@ app.post('/api/v1/auth/send-activation', async (req, res) => {
 
 app.post('/api/v1/auth/verify-activation', (req, res) => {
   const { email = '', code = '' } = req.body || {};
-  const cleanEmail = String(email).trim().toLowerCase();
+  const cleanEmail = normalizeStrictEmail(email);
   const cleanCode = String(code).trim();
+
+  if (!cleanEmail) {
+    return res.status(400).json({ error: 'INVALID_EMAIL', message: 'Enter a valid email address.' });
+  }
 
   const record = EMAIL_AUTH_STORE.get(cleanEmail);
   if (!record) {
@@ -2156,63 +2429,42 @@ app.post('/api/v1/auth/verify-activation', (req, res) => {
 
 app.post('/api/v1/auth/email-signin', (req, res) => {
   const { email = '', password = '' } = req.body || {};
-  const cleanEmail = String(email).trim().toLowerCase();
+  const cleanEmail = normalizeStrictEmail(email);
   if (!cleanEmail || !password) {
     return res.status(400).json({ error: 'MISSING_CREDENTIALS', message: 'Email and password are required.' });
   }
 
   const existing = EMAIL_AUTH_STORE.get(cleanEmail);
-
-  if (existing) {
-    if (!verifyEmailPassword(String(password), existing.passwordHash, existing.passwordSalt)) {
-      return res.status(401).json({ error: 'INVALID_PASSWORD', message: 'Incorrect password.' });
-    }
-    if (!existing.activated) {
-      return res.status(403).json({
-        error: 'ACTIVATION_REQUIRED',
-        message: 'Account requires activation code verification. Check your email inbox.',
-      });
-    }
-    return res.status(200).json({
-      status: 'SIGNED_IN',
-      user: {
-        uid: existing.uid,
-        email: existing.email,
-        displayName: existing.displayName,
-      },
+  if (!existing) {
+    return res.status(401).json({
+      error: 'INVALID_CREDENTIALS',
+      message: 'No account found for this email. Tap Sign Up to create and activate an account.',
     });
   }
 
-  // Register and sign in direct email/password account with per-user salted scrypt hash
-  const newUid = `usr_${crypto.randomBytes(6).toString('hex')}`;
-  const displayName = '';
-  const { hash: passwordHash, salt: passwordSalt } = hashEmailPassword(String(password));
-  EMAIL_AUTH_STORE.set(cleanEmail, {
-    uid: newUid,
-    email: cleanEmail,
-    displayName,
-    passwordHash,
-    passwordSalt,
-    channel: 'email',
-    activationCode: '000000',
-    activated: true,
-    createdAt: new Date().toISOString(),
-  });
-
+  if (!verifyEmailPassword(String(password), existing.passwordHash, existing.passwordSalt)) {
+    return res.status(401).json({ error: 'INVALID_PASSWORD', message: 'Incorrect password.' });
+  }
+  if (!existing.activated) {
+    return res.status(403).json({
+      error: 'ACTIVATION_REQUIRED',
+      message: 'Account requires activation code verification. Check your email inbox.',
+    });
+  }
   return res.status(200).json({
     status: 'SIGNED_IN',
     user: {
-      uid: newUid,
-      email: cleanEmail,
-      displayName,
+      uid: existing.uid,
+      email: existing.email,
+      displayName: existing.displayName,
     },
   });
 });
 
 app.post('/api/v1/auth/forgot-password', async (req, res) => {
   const { email = '', gmailAccessToken = '' } = req.body || {};
-  const cleanEmail = String(email).trim().toLowerCase();
-  if (!cleanEmail || !cleanEmail.includes('@')) {
+  const cleanEmail = normalizeStrictEmail(email);
+  if (!cleanEmail) {
     return res.status(400).json({ error: 'INVALID_EMAIL', message: 'Enter a valid email address.' });
   }
 
@@ -2238,7 +2490,7 @@ app.post('/api/v1/auth/forgot-password', async (req, res) => {
       passwordHash: '',
       channel: 'email',
       activationCode: '000000',
-      activated: true,
+      activated: false,
       createdAt: new Date().toISOString(),
       resetCode,
       resetCodeExpiresAt,
@@ -2266,11 +2518,11 @@ app.post('/api/v1/auth/forgot-password', async (req, res) => {
 
 app.post('/api/v1/auth/reset-password', (req, res) => {
   const { email = '', code = '', newPassword = '' } = req.body || {};
-  const cleanEmail = String(email).trim().toLowerCase();
+  const cleanEmail = normalizeStrictEmail(email);
   const cleanCode = String(code).trim();
   const cleanPassword = String(newPassword);
 
-  if (!cleanEmail || !cleanEmail.includes('@')) {
+  if (!cleanEmail) {
     return res.status(400).json({ error: 'INVALID_EMAIL', message: 'Enter a valid email address.' });
   }
   if (!cleanCode || cleanCode.length < 6) {
@@ -2789,17 +3041,19 @@ app.post('/api/v1/ci/trigger', authenticateApiKey, async (req, res) => {
   const githubToken =
     (req.headers['x-github-token'] as string) || String(req.body?.githubToken || '').trim() || undefined;
 
-  if (!repo || !String(repo).includes('/')) {
+  const cleanRepo = String(repo || '').trim().replace(/^\/+|\/+$/g, '');
+  const cleanBranch = String(branch || 'main').trim();
+  if (!isValidRepoSlug(cleanRepo) || !isValidBranchName(cleanBranch)) {
     return res.status(400).json({
       error: 'INVALID_REPO',
-      message: 'A real GitHub owner/repo is required to refresh or dispatch CI workflows.',
+      message: 'A real GitHub owner/repo and valid branch name are required to refresh or dispatch CI workflows.',
     });
   }
 
   if (githubToken && workflowId) {
     try {
       const dispatchRes = await fetch(
-        `https://api.github.com/repos/${String(repo).trim()}/actions/workflows/${encodeURIComponent(String(workflowId))}/dispatches`,
+        `https://api.github.com/repos/${cleanRepo}/actions/workflows/${encodeURIComponent(String(workflowId))}/dispatches`,
         {
           method: 'POST',
           headers: {
@@ -2808,7 +3062,7 @@ app.post('/api/v1/ci/trigger', authenticateApiKey, async (req, res) => {
             'User-Agent': 'Nerve-Work-Surface',
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ ref: branch }),
+          body: JSON.stringify({ ref: cleanBranch }),
         }
       );
       if (!dispatchRes.ok) {
@@ -2849,10 +3103,11 @@ app.get('/api/v1/ci/metrics-30d', authenticateApiKey, async (req, res) => {
     ghHeaders.Authorization = `Bearer ${githubToken}`;
   }
 
+  const cleanFilter = repoFilter.replace(/^\/+|\/+$/g, '');
   const targetRepos =
-    repoFilter !== 'all' && repoFilter.includes('/')
-      ? [repoFilter]
-      : Array.from(CI_BUILD_HEALTH_STORE.keys()).filter((r) => r.includes('/'));
+    cleanFilter !== 'all' && isValidRepoSlug(cleanFilter)
+      ? [cleanFilter]
+      : Array.from(CI_BUILD_HEALTH_STORE.keys()).filter((r) => isValidRepoSlug(r));
 
   const allRuns: any[] = [];
   await Promise.all(
@@ -3696,8 +3951,8 @@ app.get('/api/v1/github/peers', async (_req, res) => {
 // Fetch Real GitHub Repository Metadata & Source File Content
 app.get('/api/v1/github/repo-files', async (req, res) => {
   const repoSlug = String(req.query.repo || '').trim().replace(/^\/+|\/+$/g, '');
-  if (!repoSlug || !repoSlug.includes('/')) {
-    return res.status(400).json({ error: 'INVALID_REPO', message: 'Provide owner/repo format.' });
+  if (!isValidRepoSlug(repoSlug)) {
+    return res.status(400).json({ error: 'INVALID_REPO', message: 'Provide valid owner/repo format.' });
   }
 
   const githubToken =
@@ -3849,13 +4104,11 @@ app.get('/api/v1/github/file-content', async (req, res) => {
   const filePath = String(req.query.path || '').trim().replace(/^\/+/, '');
 
   if (
-    !repoSlug ||
-    !repoSlug.includes('/') ||
-    !filePath ||
-    filePath.includes('..') ||
-    repoSlug.includes('..')
+    !isValidRepoSlug(repoSlug) ||
+    !isValidBranchName(branch) ||
+    !isValidRepoFilePath(filePath)
   ) {
-    return res.status(400).json({ error: 'Valid repo and file path are required' });
+    return res.status(400).json({ error: 'Valid repo, branch, and file path are required' });
   }
 
   try {
@@ -4239,11 +4492,13 @@ app.post('/api/v1/ci/track-repo', authenticateApiKey, async (req, res) => {
   const githubToken =
     (req.headers['x-github-token'] as string) || String(req.body?.githubToken || '').trim() || undefined;
 
-  if (!repo || !String(repo).includes('/')) {
-    return res.status(400).json({ error: 'MISSING_REPO', message: 'Field repo (owner/repo) is required.' });
+  const cleanRepo = String(repo || '').trim().replace(/^\/+|\/+$/g, '');
+  const cleanBranch = String(branch || 'main').trim();
+  if (!isValidRepoSlug(cleanRepo) || !isValidBranchName(cleanBranch)) {
+    return res.status(400).json({ error: 'MISSING_REPO', message: 'Valid field repo (owner/repo) and branch are required.' });
   }
 
-  const record = await fetchRealGitHubCiRecord(String(repo), String(branch), githubToken);
+  const record = await fetchRealGitHubCiRecord(cleanRepo, cleanBranch, githubToken);
   CI_BUILD_HEALTH_STORE.set(record.repo, record);
 
   res.status(201).json({
@@ -4254,18 +4509,25 @@ app.post('/api/v1/ci/track-repo', authenticateApiKey, async (req, res) => {
 });
 
 app.get('/api/v1/keys/list', authenticateApiKey, (req, res) => {
-  const list = Array.from(API_KEYS_STORE.entries()).map(([raw, record]) => ({
+  const list = Array.from(API_KEYS_STORE.values()).map((record) => ({
     keyId: record.keyId,
     name: record.name,
+    environment: record.environment,
+    status: 'ACTIVE',
     keyPrefix: record.keyPrefix,
     ownerOrg: record.ownerOrg,
+    rateLimitPerMinute: record.rateLimitPerMinute,
+    supportedHeaders: ['Authorization: Bearer <key>', 'X-Nerve-API-Key: <key>'],
+    sealedAfterIntegration: Boolean(record.sealedAfterIntegration),
+    sealedAt: record.sealedAt || null,
     createdAt: record.createdAt,
+    scopesCount: record.scopes.length,
     scopes: record.scopes,
-    rawSample: raw,
   }));
 
   res.json({
     protocol: 'nerve.auth.v1',
+    engineVersion: '2.0.0',
     totalKeys: list.length,
     keys: list,
   });
@@ -4934,24 +5196,71 @@ app.get('/api/v1/webhooks/events', authenticateApiKey, (_req, res) => {
 
 // 5. Feature 4: Inline Codespaces Execution Endpoint
 // SSRF-safe IP and URL validation for real terminal HTTP/TLS/DNS network probes
+const expandIpv6Hextets = (ipInput: string): number[] | null => {
+  const clean = ipInput.split('%')[0].trim().toLowerCase();
+  if (!net.isIPv6(clean)) return null;
+  const halves = clean.split('::');
+  if (halves.length > 2) return null;
+  const parsePart = (part: string): number[] =>
+    part
+      ? part.split(':').flatMap((seg) => {
+          if (seg.includes('.')) {
+            const v4 = seg.split('.').map(Number);
+            if (v4.length !== 4 || v4.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return [];
+            return [(v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]];
+          }
+          const val = parseInt(seg, 16);
+          return Number.isNaN(val) ? [] : [val];
+        })
+      : [];
+  const left = parsePart(halves[0]);
+  const right = halves.length === 2 ? parsePart(halves[1]) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 0) return null;
+  const hextets = [...left, ...new Array(Math.max(0, missing)).fill(0), ...right];
+  return hextets.length === 8 ? hextets : null;
+};
+
 const isPrivateOrReservedIp = (ipRaw: string): boolean => {
-  const ip = ipRaw.trim().toLowerCase();
+  const ip = ipRaw.trim().toLowerCase().split('%')[0];
   if (!ip) return true;
-  if (ip === '::1' || ip === '::' || ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) {
-    return true;
+
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
   }
-  const v4Mapped = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
-  const parts = v4Mapped.split('.').map((p) => Number(p));
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-    return net.isIPv6(ip) ? false : true;
+
+  const h = expandIpv6Hextets(ip);
+  if (!h) return true;
+
+  // Unspecified ::/128 or Loopback ::1/128
+  if (h.slice(0, 7).every((v) => v === 0) && (h[7] === 0 || h[7] === 1)) return true;
+  // IPv4-mapped ::ffff:0:0/96 -> recursively check embedded IPv4
+  if (h.slice(0, 5).every((v) => v === 0) && h[5] === 0xffff) {
+    const embeddedV4 = `${h[6] >> 8}.${h[6] & 0xff}.${h[7] >> 8}.${h[7] & 0xff}`;
+    return isPrivateOrReservedIp(embeddedV4);
   }
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a >= 224) return true;
+  // NAT64 64:ff9b::/96 or 64:ff9b:1::/48
+  if (h[0] === 0x0064 && h[1] === 0xff9b) return true;
+  // Discard 100::/64
+  if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+  // Documentation 2001:db8::/32
+  if (h[0] === 0x2001 && h[1] === 0x0db8) return true;
+  // Unique Local fc00::/7
+  if ((h[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local fe80::/10 and Site-local fec0::/10
+  if ((h[0] & 0xffc0) === 0xfe80 || (h[0] & 0xffc0) === 0xfec0) return true;
+  // Multicast ff00::/8
+  if ((h[0] & 0xff00) === 0xff00) return true;
+
   return false;
 };
 
@@ -5254,7 +5563,7 @@ const executeRealTlsCheck = async (
   const rawTarget = hostMatch?.[1] || '';
   if (!rawTarget) {
     return {
-      output: `\x1b[31mUsage: ssl check <hostname|url> (e.g. ssl check eos.stegverse.org)\x1b[0m`,
+      output: `\x1b[31mUsage: ssl check <hostname|url> (e.g. ssl check api.example.com)\x1b[0m`,
       exitCode: 1,
     };
   }
@@ -5398,7 +5707,7 @@ const executeRealAnchorAudit = async (
 
   if (!rawTarget) {
     return {
-      output: `\x1b[31mUsage: anchor test <https://target-url> (e.g. anchor test https://eos.stegverse.org/anchor/test)\x1b[0m`,
+      output: `\x1b[31mUsage: anchor test <https://target-url> (e.g. anchor test https://api.example.com/health)\x1b[0m`,
       exitCode: 1,
     };
   }
@@ -5432,7 +5741,7 @@ const executeRealAnchorAudit = async (
     try {
       resp = await fetch(url.toString(), {
         method: 'GET',
-        headers: { 'User-Agent': 'anchor-test-client/1.0', Accept: '*/*' },
+        headers: { 'User-Agent': 'Nerve-Security-Audit/2.0', Accept: '*/*' },
         redirect: 'manual',
         signal: controller.signal,
       });
@@ -5653,7 +5962,7 @@ const executeRealSecurityAudit = async (
   }
 
   // Mode 2: Real Dependency & Repository Security Audit via GitHub + OSV.dev
-  const targetRepo = repoArgMatch?.[1] || repo;
+  const targetRepo = (repoArgMatch?.[1] || repo).trim().replace(/^\/+|\/+$/g, '');
   const ghHeaders: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     'User-Agent': 'Nerve-Work-Surface',
@@ -5665,6 +5974,12 @@ const executeRealSecurityAudit = async (
   let repoTreeWarnings: string[] = [];
 
   if (targetRepo.includes('/')) {
+    if (!isValidRepoSlug(targetRepo) || !isValidBranchName(branch)) {
+      return {
+        output: `\x1b[31mInvalid repository slug or branch format.\x1b[0m`,
+        exitCode: 1,
+      };
+    }
     try {
       const rawUrl = `https://raw.githubusercontent.com/${targetRepo}/${encodeURIComponent(branch)}/package.json`;
       const rawRes = await fetch(rawUrl, { headers: githubToken ? { Authorization: `Bearer ${githubToken}`, 'User-Agent': 'Nerve-Work-Surface' } : { 'User-Agent': 'Nerve-Work-Surface' } });
@@ -5800,7 +6115,8 @@ const executeRealGitHubOrWorkspaceCommand = async (
   githubToken?: string
 ): Promise<{ output: string; exitCode: number } | null> => {
   const lower = trimmed.toLowerCase();
-  const isGitHubRepo = repo.includes('/') && !repo.startsWith('local/');
+  const cleanRepo = repo.trim().replace(/^\/+|\/+$/g, '');
+  const isGitHubRepo = isValidRepoSlug(cleanRepo) && !cleanRepo.startsWith('local/') && isValidBranchName(branch);
   const ghHeaders: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     'User-Agent': 'Nerve-Work-Surface',
@@ -6487,7 +6803,7 @@ app.post('/api/v1/copilot/collaborate', authenticateApiKey, async (req, res) => 
     const systemInstruction = [
       `You are Nerve Shark, the friendly, clear, dual-mode AI assistant built into Nerve (a GitHub-native, end-to-end encrypted developer workspace).`,
       `You serve two roles seamlessly:`,
-      `1. App Guide & Chatbox (mode="chat"): Help users easily understand and use Nerve in plain, approachable language—without unnecessary jargon. Know Nerve's exact UI and features: Top navbar (tapping the user Avatar when signed in opens a full-viewport left-aligned plain navigation drawer with only the code icon beside the user's avatar, imported name if any, and email at the top header, bold-only active tab text, plain New Issue and Sign In, and plain red Log out; when signed out, the drawer header displays only Nerve and opens without Profile); Sign-in Identity Rule (Nerve never auto-suggests or pre-fills a name or username when a user signs in—the only allowed auto-population rule is importing profile info from a same-email GitHub, Bitbucket, GitLab, Codeberg, or Gitea account); Warnings & Notifications (all warnings and user-action popup notifications automatically disappear after 6 seconds and include a plain X cancel icon without hover styling); Workspace left sidebar (Search repos/peers, Nerve Shark chatbox, Direct Messages with E2EE AES-GCM-256, Tracked Repositories, Focus Mode toggle, Code & Terminal panel); Right panel (Code Viewer with deep links like owner/repo#main/file.ts:L42 and built-in Codespace Terminal running live curl, PowerShell Invoke-WebRequest, Python urllib, anchor test, security audit for URLs or live OSV.dev repository advisories, ssl check, ping, and jwt decode); Incidents tab (multi-scope New Issue / /bug dispatch supporting Repository, Tested App / Endpoint, and Security Audit targets, STOP to discard investigating tickets without saving a record—auto-deactivated once investigation completes, Cancel to exit while keeping records, View All recorded entries tab, per-entry log deletion, log triage, PR diffs); Public Profile (inline width-matched push-down platform dropdown for Bitbucket, GitLab, Codeberg, Gitea, and GitHub alongside @username fetch, strictly verified by matching signed-in email, plus silent automatic GitHub account detection by email); Integration tab (v1.8.0 Overview & Live Gemini health probe, API Keys nrve_live_/nrve_test_, Workspace & GitHub SSH Keys, API & SDKs including live HTTP/TLS/security endpoints, /api/v1/profile/verify-sync, /api/v1/incidents/workflow-control, and /api/v1/ui/navigation-menu, Embedded Ask Nerve Shark assistant); Commands (/bug to report an issue, @shark to call you in a peer chat, /exit or :q or Close to leave a chat, /cancel shark to abort); Contact email: nervep2p@gmail.com.`,
+      `1. App Guide & Chatbox (mode="chat"): Help users easily understand and use Nerve in plain, approachable language—without unnecessary jargon. Know Nerve's exact UI and features: Top navbar (tapping the user Avatar when signed in opens a full-viewport left-aligned plain navigation drawer with only the code icon beside the user's avatar, imported name if any, and email at the top header, bold-only active tab text, plain New Issue and Sign In, and plain red Log out; when signed out, the drawer header displays only Nerve and opens without Profile); Sign-in Identity Rule (Nerve never auto-suggests or pre-fills a name or username when a user signs in—the only allowed auto-population rule is importing profile info from a same-email GitHub, Bitbucket, GitLab, Codeberg, or Gitea account); Warnings & Notifications (all warnings and user-action popup notifications automatically disappear after 6 seconds and include a plain X cancel icon without hover styling); Workspace left sidebar (Search repos/peers, Nerve Shark chatbox, Direct Messages with E2EE AES-GCM-256, Tracked Repositories, Focus Mode toggle, Code & Terminal panel); Right panel Display Board & Terminal (conditional Repos and execution-tag placeholders like Fetch, Test, Build, Debug, Anchor, Audit on top left, accordion run collapse with far-right chevron arrows, silent top/bottom inlet chambers without entry counters, center br button to view Repos & Execution side-by-side and collapse back to the pre-split workflow with a left/right Rotate button and continuous workflow routing, clearing terminal or closing repo auto-hides br, icon-only Full Display toggle plus Copy & Download on top right, structured verdict summary + line-by-line observations, and Codespace Terminal running live curl, PowerShell Invoke-WebRequest, Python urllib, anchor test, security audit for URLs or live OSV.dev repository advisories, ssl check, ping, and jwt decode); Incidents tab (multi-scope New Issue / /bug dispatch supporting Repository, Tested App / Endpoint, and Security Audit targets, STOP to discard investigating tickets without saving a record—auto-deactivated once investigation completes, Cancel to exit while keeping records, View All recorded entries tab, per-entry log deletion, log triage, PR diffs); Public Profile (inline width-matched push-down platform dropdown for Bitbucket, GitLab, Codeberg, Gitea, and GitHub alongside @username fetch, strictly verified by matching signed-in email, plus silent automatic GitHub account detection by email); Integration tab (v2.0.0 Overview & Live Gemini health probe, API Keys nrve_live_/nrve_test_ with full synced attributes & terminal sync, Workspace & GitHub SSH Keys, API & SDKs including live HTTP/TLS/security endpoints, output_analyzer, display_board, integration_sync, /api/v1/profile/verify-sync, /api/v1/incidents/workflow-control, and /api/v1/ui/navigation-menu, Embedded Ask Nerve Shark assistant); Commands (/bug to report an issue, @shark to call you in a peer chat, /exit or :q or Close to leave a chat, /cancel shark to abort); Contact email: nervep2p@gmail.com.`,
       `2. Coding & Debugging Copilot (mode="code"): When the user asks to review, debug, fix, refactor, or write code (or references a bug/file/snippet), provide a clear explanation plus a concrete suggestedPatch, recommendedTerminalCommand, and conventional commit prTitle.`,
       `CRITICAL: If the user is asking a general question, greeting you, or asking how to use Nerve or Integration (NOT requesting a code patch), you MUST set mode="chat" and leave suggestedPatch, recommendedTerminalCommand, and prTitle as empty strings "".`,
       `Active surface: ${surface}. ${repo ? `Open repo: ${repo}#${branch}${filePath ? `/${filePath}` : ''}.` : 'No repository currently open.'}`,

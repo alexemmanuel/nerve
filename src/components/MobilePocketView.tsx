@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { getActiveClientApiKey } from '../utils/securityEncoding';
 import {
   Bug,
   CheckCircle2,
@@ -32,7 +33,10 @@ export const MobilePocketView: React.FC<MobilePocketViewProps> = ({
     try {
       const res = await fetch('/api/v1/codespaces/execute', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${getActiveClientApiKey()}`,
+        },
         body: JSON.stringify({
           command: 'npm test',
           repo: 'workspace',

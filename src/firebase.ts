@@ -28,9 +28,11 @@ import {
   serverTimestamp,
   updateDoc,
   deleteDoc,
+  limit,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import { DeveloperPeer } from './data/mockWorkspaceData';
+import { getActiveClientApiKey } from './utils/securityEncoding';
 
 // Always read authDomain directly from imported firebaseConfig
 export const TARGET_AUTH_DOMAIN: string = firebaseConfig.authDomain;
@@ -424,7 +426,7 @@ export async function syncAuthenticatedUserAndPeers(
   // Load user's saved GitHub peers from Firestore
   const peersCollectionPath = 'github_peers';
   try {
-    const q = query(collection(db, peersCollectionPath), where('ownerId', '==', uid));
+    const q = query(collection(db, peersCollectionPath), where('ownerId', '==', uid), limit(100));
     const snap = await getDocs(q);
 
     if (!snap.empty) {
@@ -600,7 +602,11 @@ export async function fetchConnectedUsersByEmail(
       const params = new URLSearchParams();
       if (cleanEmail) params.set('email', cleanEmail);
       if (githubProviderHandle) params.set('githubHandle', String(githubProviderHandle));
-      const res = await fetch(`/api/v1/users/by-email?${params.toString()}`);
+      const res = await fetch(`/api/v1/users/by-email?${params.toString()}`, {
+        headers: {
+          Authorization: `Bearer ${getActiveClientApiKey()}`,
+        },
+      });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.users)) {
@@ -768,7 +774,10 @@ export async function verifyAndPullPlatformProfile(
   try {
     const res = await fetch('/api/v1/profile/verify-sync', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${getActiveClientApiKey()}`,
+      },
       body: JSON.stringify({
         platform,
         username: cleanHandle,

@@ -45,6 +45,7 @@ import { copyTextToClipboard } from '../utils/clipboard';
 import {
   auth,
   githubProvider,
+  GithubAuthProvider,
   googleStandardProvider,
   GoogleAuthProvider,
   signInWithPopup,
@@ -131,6 +132,12 @@ interface IntegrationProps {
     emailSession?: { uid: string; email: string; displayName: string } | null
   ) => void;
   onUpdateRepoCiStatus?: (repo: string, status: 'Passing' | 'Failing' | 'Running') => void;
+  onSyncTerminalExecution?: (
+    command: string,
+    output: string,
+    exitCode: number,
+    telemetry?: { cpuPercent: number; memoryMb: number } | null
+  ) => void;
   isDark: boolean;
 }
 
@@ -196,7 +203,7 @@ const LIVE_ENDPOINTS: Array<{
     label: '4. Live HTTP / CLI Probe',
     path: '/api/v1/codespaces/execute',
     defaultBody: {
-      command: 'curl -i -A "anchor-test-client/1.0" https://eos.stegverse.org/anchor/test',
+      command: 'curl -i https://api.example.com/health',
       repo: 'vitejs/vite',
       branch: 'main',
     },
@@ -206,17 +213,17 @@ const LIVE_ENDPOINTS: Array<{
     label: '4b. Security Audit',
     path: '/api/v1/codespaces/execute',
     defaultBody: {
-      command: 'security audit https://eos.stegverse.org/anchor/test',
+      command: 'security audit https://api.example.com/health',
       repo: 'workspace',
       branch: 'main',
     },
   },
   {
     id: 'anchor_audit_cli',
-    label: '4c. Anchor Audit',
+    label: '4c. Endpoint Audit',
     path: '/api/v1/codespaces/execute',
     defaultBody: {
-      command: 'anchor test https://eos.stegverse.org/anchor/test',
+      command: 'anchor test https://api.example.com/health',
       repo: 'workspace',
       branch: 'main',
     },
@@ -226,7 +233,7 @@ const LIVE_ENDPOINTS: Array<{
     label: '4d. Live TLS / SSL',
     path: '/api/v1/codespaces/execute',
     defaultBody: {
-      command: 'ssl check eos.stegverse.org',
+      command: 'ssl check api.example.com',
       repo: 'workspace',
       branch: 'main',
     },
@@ -250,13 +257,13 @@ const LIVE_ENDPOINTS: Array<{
     defaultBody: {
       reporterHandle: 'developer-a',
       issueType: 'security_audit',
-      targetUrl: 'https://eos.stegverse.org/anchor/test',
+      targetUrl: 'https://api.example.com/health',
       httpMethod: 'GET',
       severity: 'Medium',
-      verificationCommand: 'security audit https://eos.stegverse.org/anchor/test',
-      targetRepo: 'eos.stegverse.org',
+      verificationCommand: 'security audit https://api.example.com/health',
+      targetRepo: 'api.example.com',
       branch: 'main',
-      filePath: '/anchor/test',
+      filePath: '/health',
       lineNumber: 1,
       summary: 'Live security header and TLS posture audit for tested endpoint',
     },
@@ -324,13 +331,13 @@ const LIVE_ENDPOINTS: Array<{
     path: '/api/v1/incidents/triage-logs',
     defaultBody: {
       ticketId: 'INC-709',
-      repo: 'eos.stegverse.org',
+      repo: 'api.example.com',
       branch: 'main',
-      targetUrl: 'https://eos.stegverse.org/anchor/test',
-      filePath: '/anchor/test',
+      targetUrl: 'https://api.example.com/health',
+      filePath: '/health',
       lineNumber: 1,
       failureLogs: [
-        'Missing Content-Security-Policy header on https://eos.stegverse.org/anchor/test',
+        'Missing Content-Security-Policy header on https://api.example.com/health',
         'Process completed with exit code 1.',
       ],
     },
@@ -343,7 +350,7 @@ const LIVE_ENDPOINTS: Array<{
       engine: 'codespaces',
       action: 'execute',
       payload: {
-        command: 'security audit https://eos.stegverse.org/anchor/test',
+        command: 'security audit https://api.example.com/health',
         repo: 'workspace',
         branch: 'main',
       },
@@ -357,9 +364,9 @@ const LIVE_ENDPOINTS: Array<{
       instanceName: 'terminal',
       subTab: 'build',
       logs: [
-        '$ curl -i -A "anchor-test-client/1.0" https://eos.stegverse.org/anchor/test',
+        '$ curl -i https://api.example.com/health',
         'HTTP/1.1 200 OK',
-        'Server: cloudflare',
+        'Content-Type: application/json',
       ],
     },
   },
@@ -471,7 +478,7 @@ const LIVE_ENDPOINTS: Array<{
     path: '/api/v1/p2p/messages/search',
     defaultBody: {
       channelId: 'developer-b',
-      query: 'anchor',
+      query: 'health',
       messages: [
         {
           id: 'msg_01',
@@ -479,7 +486,7 @@ const LIVE_ENDPOINTS: Array<{
           senderName: 'Developer B',
           senderRole: 'peer',
           timestamp: '10:12 AM',
-          text: 'Verified https://eos.stegverse.org/anchor/test headers and vitejs/vite#main/package.json:L1.',
+          text: 'Verified https://api.example.com/health headers and vitejs/vite#main/package.json:L1.',
         },
       ],
     },
@@ -557,6 +564,56 @@ const LIVE_ENDPOINTS: Array<{
       action: 'follow',
     },
   },
+  {
+    id: 'keys_list',
+    label: '35. Live/Test Key Attributes',
+    method: 'GET',
+    path: '/api/v1/keys/list',
+    defaultBody: {},
+  },
+  {
+    id: 'output_analyzer_call',
+    label: '36. Output Analyzer Engine',
+    path: '/api/v1/engine/call',
+    defaultBody: {
+      engine: 'output_analyzer',
+      action: 'execute',
+      payload: {
+        command: 'curl -i https://api.example.com/health',
+        exitCode: 0,
+      },
+    },
+  },
+  {
+    id: 'display_board_call',
+    label: '37. Display Board, Chambers & Rotate',
+    path: '/api/v1/engine/call',
+    defaultBody: {
+      engine: 'display_board',
+      action: 'execute',
+      payload: {
+        mode: 'split',
+        rotateSwap: false,
+        accordionCollapse: true,
+        silentInletChambers: true,
+        fullDisplayToggle: true,
+        restorePreSplitOnCollapse: true,
+      },
+    },
+  },
+  {
+    id: 'integration_sync_call',
+    label: '38. Integration Terminal Sync',
+    path: '/api/v1/engine/call',
+    defaultBody: {
+      engine: 'integration_sync',
+      action: 'execute',
+      payload: {
+        syncTerminal: true,
+        environment: 'live',
+      },
+    },
+  },
 ];
 
 // Safe ISO timestamp formatter preventing RangeError: Invalid time value crashes
@@ -591,6 +648,7 @@ export const Integration: React.FC<IntegrationProps> = ({
   onOpenConnectedUsers,
   onUserAuthenticated,
   onUpdateRepoCiStatus,
+  onSyncTerminalExecution,
   isDark,
 }) => {
   const activeKey = keyEnvironment === 'live' ? liveApiKey : testApiKey;
@@ -830,7 +888,7 @@ export const Integration: React.FC<IntegrationProps> = ({
       error?: string;
     };
   }>({
-    engineVersion: '1.8.0',
+    engineVersion: '2.0.0',
     contactEmail: NERVE_PROFILE_EMAIL,
     runtime: 'vercel-serverless',
     geminiModel: 'gemini-4-hydrogen',
@@ -851,7 +909,7 @@ export const Integration: React.FC<IntegrationProps> = ({
       if (res.ok) {
         const data = await res.json();
         setProfileHealth({
-          engineVersion: data.engineVersion || '1.8.0',
+          engineVersion: data.engineVersion || '2.0.0',
           contactEmail: data.contactEmail || NERVE_PROFILE_EMAIL,
           runtime: data.runtime || 'vercel-serverless',
           geminiModel: data.geminiModel || 'gemini-4-hydrogen',
@@ -1140,6 +1198,7 @@ export const Integration: React.FC<IntegrationProps> = ({
     setIsVerifyingGate(true);
     try {
       const result = await signInWithPopup(auth, googleStandardProvider);
+      const oauthAccessToken = GoogleAuthProvider.credentialFromResult(result)?.accessToken || '';
       const confirmedEmail = result.user?.email || NERVE_PROFILE_EMAIL;
       try {
         await fetch('/api/v1/integration/request-access', {
@@ -1149,6 +1208,8 @@ export const Integration: React.FC<IntegrationProps> = ({
             email: confirmedEmail,
             providerType: 'user',
             instantConfirm: true,
+            oauthProvider: 'google',
+            oauthAccessToken,
           }),
         });
       } catch {
@@ -1194,6 +1255,7 @@ export const Integration: React.FC<IntegrationProps> = ({
     setIsVerifyingGate(true);
     try {
       const result = await signInWithPopup(auth, githubProvider);
+      const oauthAccessToken = GithubAuthProvider.credentialFromResult(result)?.accessToken || '';
       const confirmedEmail = result.user?.email || NERVE_PROFILE_EMAIL;
       try {
         await fetch('/api/v1/integration/request-access', {
@@ -1203,6 +1265,8 @@ export const Integration: React.FC<IntegrationProps> = ({
             email: confirmedEmail,
             providerType: 'third-party',
             instantConfirm: true,
+            oauthProvider: 'github',
+            oauthAccessToken,
           }),
         });
       } catch {
@@ -1273,14 +1337,14 @@ export const Integration: React.FC<IntegrationProps> = ({
         return {
           repo: targetRepo,
           branch: 'main',
-          command: 'security audit https://eos.stegverse.org/anchor/test',
-          targetUrl: 'https://eos.stegverse.org/anchor/test',
+          command: 'security audit https://api.example.com/health',
+          targetUrl: 'https://api.example.com/health',
         };
       case 'incidents':
         return {
           issueType: 'security_audit',
-          targetRepo: 'eos.stegverse.org',
-          targetUrl: 'https://eos.stegverse.org/anchor/test',
+          targetRepo: 'api.example.com',
+          targetUrl: 'https://api.example.com/health',
           ticketId: 'INC-709',
         };
       case 'nerve_shark':
@@ -1317,7 +1381,7 @@ export const Integration: React.FC<IntegrationProps> = ({
       case 'p2p_message_search':
         return {
           channelId: 'developer-b',
-          query: 'anchor',
+          query: 'health',
           repo: targetRepo,
           filePath: 'package.json',
           lineNumber: 1,
@@ -1386,6 +1450,25 @@ export const Integration: React.FC<IntegrationProps> = ({
           probe: 'gemini',
           contactEmail: callerEmail,
         };
+      case 'output_analyzer':
+        return {
+          command: 'curl -i https://api.example.com/health',
+          exitCode: 0,
+        };
+      case 'display_board':
+        return {
+          mode: 'split',
+          rotateSwap: false,
+          accordionCollapse: true,
+          silentInletChambers: true,
+          fullDisplayToggle: true,
+          restorePreSplitOnCollapse: true,
+        };
+      case 'integration_sync':
+        return {
+          syncTerminal: true,
+          environment: keyEnvironment,
+        };
       default:
         return {
           repo: targetRepo,
@@ -1441,6 +1524,7 @@ export const Integration: React.FC<IntegrationProps> = ({
     JSON.stringify(LIVE_ENDPOINTS[0].defaultBody, null, 2)
   );
   const [responseJson, setResponseJson] = useState<string>('');
+  const [endpointVerdict, setEndpointVerdict] = useState<{ status: 'success' | 'failure'; label: string } | null>(null);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
 
   // SSH Key Configuration state & Modal for local Git surfaces -> GitHub authentication
@@ -2106,7 +2190,10 @@ export const Integration: React.FC<IntegrationProps> = ({
       setActiveKeySealed(true);
       fetch('/api/v1/keys/seal', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${text || activeKey}`,
+        },
         body: JSON.stringify({
           apiKey: text,
           targetApp: customOrg.trim() || integrationVerifiedEmail || 'Third-Party App Integration',
@@ -2134,8 +2221,10 @@ export const Integration: React.FC<IntegrationProps> = ({
 
   const handleExecuteEndpoint = async () => {
     setIsExecuting(true);
+    setEndpointVerdict(null);
     try {
       const method = activeEndpoint.method || 'POST';
+      let parsedBody: Record<string, any> | undefined;
       const fetchInit: RequestInit = {
         method,
         headers: {
@@ -2145,17 +2234,50 @@ export const Integration: React.FC<IntegrationProps> = ({
         },
       };
       if (method === 'POST') {
-        const parsedBody = JSON.parse(requestJson);
+        parsedBody = JSON.parse(requestJson);
         fetchInit.body = JSON.stringify(parsedBody);
       }
       const res = await fetch(activeEndpoint.path, fetchInit);
       const data = await res.json();
-      setResponseJson(JSON.stringify(data, null, 2));
+      const formattedJson = JSON.stringify(data, null, 2);
+      setResponseJson(formattedJson);
+
+      const exitCode =
+        typeof data?.exitCode === 'number'
+          ? data.exitCode
+          : res.ok && !data?.error
+          ? 0
+          : 1;
+      const syncedCommand =
+        typeof parsedBody?.command === 'string' && parsedBody.command.trim()
+          ? parsedBody.command.trim()
+          : `${method} ${activeEndpoint.path}`;
+      const syncedOutput =
+        typeof data?.output === 'string' && data.output
+          ? data.output
+          : formattedJson;
+
+      setEndpointVerdict({
+        status: exitCode === 0 ? 'success' : 'failure',
+        label:
+          exitCode === 0
+            ? `PASS · Synced to Terminal`
+            : `FAIL (exit ${exitCode}) · Synced to Terminal`,
+      });
+
+      onSyncTerminalExecution?.(
+        syncedCommand,
+        syncedOutput,
+        exitCode,
+        data?.telemetry ?? null
+      );
       fetchCiStatusFeed();
     } catch (err: any) {
-      setResponseJson(
-        JSON.stringify({ error: 'Execution error', details: err?.message }, null, 2)
-      );
+      const errMsg = err?.message || 'Execution error';
+      const errJson = JSON.stringify({ error: 'Execution error', details: errMsg }, null, 2);
+      setResponseJson(errJson);
+      setEndpointVerdict({ status: 'failure', label: 'FAIL · Synced to Terminal' });
+      onSyncTerminalExecution?.(`${activeEndpoint.method || 'POST'} ${activeEndpoint.path}`, errJson, 1, null);
     } finally {
       setIsExecuting(false);
     }
@@ -2169,7 +2291,7 @@ export const Integration: React.FC<IntegrationProps> = ({
   const curlQuickstart = `curl -X POST ${originBase}/api/v1/codespaces/execute \\
   -H "Authorization: Bearer ${activeKey}" \\
   -H "Content-Type: application/json" \\
-  -d '{"command":"security audit https://eos.stegverse.org/anchor/test","repo":"workspace"}'`;
+  -d '{"command":"security audit https://api.example.com/health","repo":"workspace"}'`;
 
   const latestMetric = hoveredPoint || metrics30d[metrics30d.length - 1];
 
@@ -2306,6 +2428,15 @@ const data = await response.json();`;
     'codespaces.line_numbers',
     'codespaces.terminal_theme',
     'codespaces.resource_telemetry',
+    'codespaces.output_analyzer',
+    'codespaces.line_diagnostics',
+    'codespaces.display_board_split',
+    'codespaces.display_board_rotate',
+    'codespaces.display_board_accordion',
+    'codespaces.display_board_inlet_chambers',
+    'codespaces.display_board_full_expand',
+    'codespaces.display_board_restore',
+    'codespaces.continuous_workflow_routing',
     'ssh.keys',
     'ssh.generate',
     'ssh.universal_remotes',
@@ -2332,6 +2463,8 @@ const data = await response.json();`;
     'webhooks.listen',
     'engine.third_party_callout',
     'integration.gmail_gate_autolock',
+    'integration.terminal_sync',
+    'keys.live_test_parity',
     'firebase.firestore_sync',
     'firebase.security_rules',
     'offline.queue_sync',
@@ -2943,6 +3076,46 @@ const data = await response.json();`;
               </button>
             </div>
 
+            {/* Synced Live / Test API Key Attributes */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-3 border-t border-[#d0d7de] dark:border-[#30363d] text-[11px]">
+              <div className="p-2 rounded border border-[#d0d7de]/70 dark:border-[#30363d]/70 bg-white dark:bg-[#0d1117]">
+                <div className="text-[#656d76] dark:text-[#8b949e]">Environment</div>
+                <div className="font-mono font-semibold text-[#1f2328] dark:text-[#e6edf3]">
+                  {keyEnvironment === 'live' ? 'Live (Production)' : 'Test (Sandbox)'}
+                </div>
+              </div>
+              <div className="p-2 rounded border border-[#d0d7de]/70 dark:border-[#30363d]/70 bg-white dark:bg-[#0d1117]">
+                <div className="text-[#656d76] dark:text-[#8b949e]">Rate Limit</div>
+                <div className="font-mono font-semibold text-[#1f2328] dark:text-[#e6edf3] tabular-nums">
+                  {keyEnvironment === 'live' ? '1,200 req/min' : '600 req/min'}
+                </div>
+              </div>
+              <div className="p-2 rounded border border-[#d0d7de]/70 dark:border-[#30363d]/70 bg-white dark:bg-[#0d1117]">
+                <div className="text-[#656d76] dark:text-[#8b949e]">Engine Sync</div>
+                <div className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                  v{profileHealth.engineVersion} · Active
+                </div>
+              </div>
+              <div className="p-2 rounded border border-[#d0d7de]/70 dark:border-[#30363d]/70 bg-white dark:bg-[#0d1117]">
+                <div className="text-[#656d76] dark:text-[#8b949e]">Auth Headers</div>
+                <div className="font-mono font-semibold text-[#1f2328] dark:text-[#e6edf3] truncate">
+                  Bearer / X-Nerve-API-Key
+                </div>
+              </div>
+              <div className="p-2 rounded border border-[#d0d7de]/70 dark:border-[#30363d]/70 bg-white dark:bg-[#0d1117]">
+                <div className="text-[#656d76] dark:text-[#8b949e]">Terminal &amp; Board</div>
+                <div className="font-mono font-semibold text-[#1f2328] dark:text-[#e6edf3]">
+                  Synced ({ALL_INTEGRATION_SCOPES.length} scopes)
+                </div>
+              </div>
+              <div className="p-2 rounded border border-[#d0d7de]/70 dark:border-[#30363d]/70 bg-white dark:bg-[#0d1117]">
+                <div className="text-[#656d76] dark:text-[#8b949e]">Seal State</div>
+                <div className="font-mono font-semibold text-[#1f2328] dark:text-[#e6edf3]">
+                  {activeKeySealed ? 'Sealed (One-Time)' : 'Unsealed (Ready)'}
+                </div>
+              </div>
+            </div>
+
             {/* Clean Collapsible & Searchable Granted Scopes */}
             <div className="pt-3 border-t border-[#d0d7de] dark:border-[#30363d] space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3521,6 +3694,9 @@ const data = await response.json();`;
                   className="w-full sm:w-auto sm:max-w-[260px] min-w-0 px-2.5 py-1.5 text-xs font-mono rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] text-[#1f2328] dark:text-[#e6edf3] cursor-pointer"
                 >
                   <option value="codespaces">codespaces (Live Terminal, HTTP Probes &amp; Security CLI)</option>
+                  <option value="output_analyzer">output_analyzer (Verdict &amp; Line-by-Line Diagnostics)</option>
+                  <option value="display_board">display_board (Accordion, Chambers, br Split &amp; Rotate)</option>
+                  <option value="integration_sync">integration_sync (Terminal &amp; Live/Test Key Sync)</option>
                   <option value="incidents">incidents (Multi-Scope /bug: Repo, App, Security)</option>
                   <option value="nerve_shark">nerve_shark (Dual-Mode Chatbox &amp; Code AI)</option>
                   <option value="profile_sync">profile_sync (Multi-Platform Same-Email Sync)</option>
@@ -3652,9 +3828,22 @@ const data = await response.json();`;
           {/* Interactive Endpoint Runner */}
           <div className="border border-[#d0d7de] dark:border-[#30363d] rounded-lg bg-white dark:bg-[#0d1117] p-4 sm:p-5 space-y-3 overflow-hidden">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
-              <h2 className="text-sm font-semibold text-[#1f2328] dark:text-[#e6edf3]">
-                Endpoint Runner ({keyEnvironment.toUpperCase()})
-              </h2>
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <h2 className="text-sm font-semibold text-[#1f2328] dark:text-[#e6edf3]">
+                  Endpoint Runner ({keyEnvironment.toUpperCase()})
+                </h2>
+                {endpointVerdict && (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold border ${
+                      endpointVerdict.status === 'success'
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300'
+                    }`}
+                  >
+                    {endpointVerdict.label}
+                  </span>
+                )}
+              </div>
               <button
                 onClick={handleExecuteEndpoint}
                 disabled={isExecuting}
@@ -3677,6 +3866,7 @@ const data = await response.json();`;
                     setSelectedEndpointId(ep.id);
                     setRequestJson(JSON.stringify(ep.defaultBody, null, 2));
                     setResponseJson('');
+                    setEndpointVerdict(null);
                   }}
                   className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
                     ep.id === selectedEndpointId
