@@ -1,4 +1,4 @@
-import express, { Request, Response, NextFunction } from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import { createServer as createHttpServer } from 'http';
 import { Server as SocketIOServer } from 'socket.io';
 import path from 'path';
@@ -35,10 +35,6 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '5mb' }));
 
-app.get('/api/health', (_req: Request, res: Response) => {
-  res.status(200).json({ status: 'ok', port: PORT, timestamp: new Date().toISOString() });
-});
-
 // Allow third-party apps & external surfaces to fetch/call Nerve APIs and Engine endpoints directly
 app.use((req: Request, res: Response, next: NextFunction) => {
   res.header('Access-Control-Allow-Origin', '*');
@@ -51,6 +47,34 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     return res.status(204).end();
   }
   next();
+});
+
+// Normalize request URL in serverless runtimes if Vercel routes strip the leading /api prefix
+app.use((req: Request, _res: Response, next: NextFunction) => {
+  if (!req.url.startsWith('/api') && (req.url.startsWith('/v1') || req.url === '/health' || req.url.startsWith('/health'))) {
+    req.url = `/api${req.url}`;
+  }
+  next();
+});
+
+app.get(['/api', '/api/'], (_req: Request, res: Response) => {
+  res.status(200).json({
+    status: 'ok',
+    protocol: 'nerve.api.v1',
+    engineVersion: '2.0.0',
+    contactEmail: 'nervep2p@gmail.com',
+    message: 'Nerve Protocol API Gateway is operational.',
+    endpoints: {
+      health: '/api/v1/health',
+      geminiProbe: '/api/v1/health?probe=gemini',
+      manifest: '/api/v1/engine/manifest',
+    },
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.status(200).json({ status: 'ok', port: PORT, timestamp: new Date().toISOString() });
 });
 
 // ----------------------------------------------------------------------------

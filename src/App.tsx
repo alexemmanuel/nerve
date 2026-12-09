@@ -749,9 +749,15 @@ export default function App() {
       timestamp: string;
     }>
   >([]);
-  const [desktopNotifPermission, setDesktopNotifPermission] = useState<string>(() =>
-    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
-  );
+  const [desktopNotifPermission, setDesktopNotifPermission] = useState<string>(() => {
+    try {
+      return typeof window !== 'undefined' && 'Notification' in window
+        ? Notification.permission
+        : 'unsupported';
+    } catch {
+      return 'unsupported';
+    }
+  });
   const prevCiStatusMapRef = useRef<Record<string, 'Passing' | 'Failing' | 'Running'>>({});
 
   // Passive Network Observer State (Automatically observes live network phases)
@@ -2617,14 +2623,14 @@ export default function App() {
     }, 6000);
 
     if (typeof window !== 'undefined' && 'Notification' in window) {
-      if (Notification.permission === 'granted') {
-        try {
+      try {
+        if (Notification.permission === 'granted') {
           new Notification(`CI/CD Build Failing · ${repoName}`, {
             body: `[${branchName} @ ${commitHash}] ${reasonText}`,
           });
-        } catch {
-          // Ignore Notification errors in restricted frames
         }
+      } catch {
+        // Ignore Notification errors in restricted frames
       }
     }
   };
