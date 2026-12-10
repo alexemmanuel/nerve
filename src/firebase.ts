@@ -36,50 +36,22 @@ import {
   limit,
   type Firestore,
 } from 'firebase/firestore';
+import firebaseConfig from '../firebase-applet-config.json';
 import { DeveloperPeer } from './data/mockWorkspaceData';
 import { getActiveClientApiKey } from './utils/securityEncoding';
 
-interface RawFirebaseAppletConfig {
-  projectId?: string;
-  appId?: string;
-  apiKey?: string;
-  authDomain?: string;
-  firestoreDatabaseId?: string;
-  storageBucket?: string;
-  messagingSenderId?: string;
-  measurementId?: string;
-}
+const resolvedFirestoreDatabaseId = (
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || ''
+).trim();
 
-// Optional local firebase-applet-config.json (ignored in git; automatically resolved in AI Studio local preview, empty on Vercel clones)
-const localConfigModules = import.meta.glob('../firebase-applet-config.json', {
-  eager: true,
-}) as Record<string, { default?: RawFirebaseAppletConfig }>;
-const localFirebaseConfig: RawFirebaseAppletConfig =
-  Object.values(localConfigModules)[0]?.default || {};
-
-function resolveFirebaseField(envKey: string, localValue?: string): string {
-  const envVal = ((import.meta.env as Record<string, string | undefined>)[envKey] || '').trim();
-  if (envVal) return envVal;
-  return (localValue || '').trim();
-}
-
-const resolvedFirestoreDatabaseId = resolveFirebaseField(
-  'VITE_FIREBASE_FIRESTORE_DATABASE_ID',
-  localFirebaseConfig.firestoreDatabaseId
-);
-
-// Resolved configuration preferring Vercel/Vite VITE_FIREBASE_* environment variables with local config fallback
 const resolvedFirebaseConfig = {
-  apiKey: resolveFirebaseField('VITE_FIREBASE_API_KEY', localFirebaseConfig.apiKey),
-  authDomain: resolveFirebaseField('VITE_FIREBASE_AUTH_DOMAIN', localFirebaseConfig.authDomain),
-  projectId: resolveFirebaseField('VITE_FIREBASE_PROJECT_ID', localFirebaseConfig.projectId),
-  storageBucket: resolveFirebaseField('VITE_FIREBASE_STORAGE_BUCKET', localFirebaseConfig.storageBucket),
-  messagingSenderId: resolveFirebaseField(
-    'VITE_FIREBASE_MESSAGING_SENDER_ID',
-    localFirebaseConfig.messagingSenderId
-  ),
-  appId: resolveFirebaseField('VITE_FIREBASE_APP_ID', localFirebaseConfig.appId),
-  measurementId: resolveFirebaseField('VITE_FIREBASE_MEASUREMENT_ID', localFirebaseConfig.measurementId),
+  apiKey: (firebaseConfig.apiKey || '').trim(),
+  authDomain: (firebaseConfig.authDomain || '').trim(),
+  projectId: (firebaseConfig.projectId || '').trim(),
+  storageBucket: (firebaseConfig.storageBucket || '').trim(),
+  messagingSenderId: (firebaseConfig.messagingSenderId || '').trim(),
+  appId: (firebaseConfig.appId || '').trim(),
+  measurementId: ((firebaseConfig as { measurementId?: string }).measurementId || '').trim(),
   firestoreDatabaseId: resolvedFirestoreDatabaseId,
 };
 

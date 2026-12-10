@@ -203,12 +203,8 @@ const API_ENDPOINTS: EndpointSpec[] = [
     path: '/api/v1/firebase/sync-status',
     summary: 'Verify provisioned Firebase Auth and Firestore database (europe-west2) peer and workspace state synchronization.',
     defaultBody: {
-      projectId:
-        ((import.meta.env as Record<string, string | undefined>).VITE_FIREBASE_PROJECT_ID || '').trim() ||
-        'your-firebase-project',
-      firestoreDatabaseId:
-        ((import.meta.env as Record<string, string | undefined>).VITE_FIREBASE_FIRESTORE_DATABASE_ID || '').trim() ||
-        '(default)',
+      projectId: 'gen-lang-client-0310681320',
+      firestoreDatabaseId: 'ai-studio-gitsurfacenative-a6673b36-a9a3-4ed1-b52e-1d3c6bf8ad06',
       region: 'europe-west2',
     },
   },

@@ -13,6 +13,7 @@ import tls from 'tls';
 import dotenv from 'dotenv';
 import nodemailer, { type Transporter } from 'nodemailer';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import firebaseAppletConfig from './firebase-applet-config.json';
 
 const execFileAsync = promisify(execFile);
 
@@ -1516,27 +1517,14 @@ function getServerFirebaseRuntimeMetadata(): {
   firestoreDatabaseId: string;
   authDomain: string;
 } {
-  let localCfg: Record<string, string> = {};
-  try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      localCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) || {};
-    }
-  } catch {
-    // Optional local file
-  }
+  const cfg = (firebaseAppletConfig || {}) as Record<string, string | undefined>;
   const projectId =
-    (process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || localCfg.projectId || '').trim() ||
-    'unconfigured';
+    (process.env.FIREBASE_PROJECT_ID || cfg.projectId || '').trim() || 'unconfigured';
   const firestoreDatabaseId =
-    (
-      process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID ||
-      process.env.FIREBASE_FIRESTORE_DATABASE_ID ||
-      localCfg.firestoreDatabaseId ||
-      ''
-    ).trim() || '(default)';
+    (process.env.FIREBASE_FIRESTORE_DATABASE_ID || cfg.firestoreDatabaseId || '').trim() ||
+    '(default)';
   const authDomain =
-    (process.env.VITE_FIREBASE_AUTH_DOMAIN || process.env.FIREBASE_AUTH_DOMAIN || localCfg.authDomain || '').trim() ||
+    (process.env.FIREBASE_AUTH_DOMAIN || cfg.authDomain || '').trim() ||
     (projectId !== 'unconfigured' ? `${projectId}.firebaseapp.com` : '');
   return { projectId, firestoreDatabaseId, authDomain };
 }

@@ -375,12 +375,8 @@ const LIVE_ENDPOINTS: Array<{
     label: '16. Firebase Sync',
     path: '/api/v1/firebase/sync-status',
     defaultBody: {
-      projectId:
-        ((import.meta.env as Record<string, string | undefined>).VITE_FIREBASE_PROJECT_ID || '').trim() ||
-        'your-firebase-project',
-      firestoreDatabaseId:
-        ((import.meta.env as Record<string, string | undefined>).VITE_FIREBASE_FIRESTORE_DATABASE_ID || '').trim() ||
-        '(default)',
+      projectId: 'gen-lang-client-0310681320',
+      firestoreDatabaseId: 'ai-studio-gitsurfacenative-a6673b36-a9a3-4ed1-b52e-1d3c6bf8ad06',
       region: 'europe-west2',
     },
   },

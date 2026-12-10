@@ -10,8 +10,7 @@ coverage/
 !.env.example
 public/assets/
 
-# Firebase local config, secrets, draft rules, and CLI logs/caches
-firebase-applet-config.json
+# Firebase CLI local caches, debug logs & draft files
 .firebaserc
 .firebase/
 firebase-debug.log*
