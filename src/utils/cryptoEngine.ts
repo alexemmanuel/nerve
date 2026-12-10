@@ -61,7 +61,7 @@ export async function deriveRoomKey(
   roomId: string
 ): Promise<DerivedKeyMaterial> {
   const encoder = new TextEncoder();
-  const normalizedPassphrase = passphrase || 'nerve-default-room-secret';
+  const normalizedPassphrase = (passphrase || '').trim() || `room:${roomId || 'global-dev-room'}`;
   const salt = await getDeterministicSalt(roomId || 'global-dev-room');
 
   const baseKey = await window.crypto.subtle.importKey(

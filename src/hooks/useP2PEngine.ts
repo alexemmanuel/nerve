@@ -681,99 +681,131 @@ export function useP2PEngine({
       setBroadcastActive(false);
     }
 
-    // 2. Socket.io WebSocket Signaling Server
+    // 2. Socket.io WebSocket Signaling Server (skip on serverless runtimes like Vercel that do not host persistent /socket.io)
     let socket: Socket | null = null;
+    let effectDisposed = false;
+    const runtimeAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+
     if (transportMode === 'socketio' || transportMode === 'hybrid') {
-      socket = io({
-        path: '/socket.io',
-        transports: ['websocket', 'polling'],
-        reconnection: true,
-        reconnectionAttempts: 10,
-        reconnectionDelay: 1500,
-      });
-      socketRef.current = socket;
-
-      socket.on('connect', () => {
-        setSignalingConnected(true);
-        setRtcState((prev) => (prev === 'disconnected' ? 'signaling' : prev));
-        socket?.emit('room:join', {
-          roomId: cleanRoom,
-          peerId,
-          handle: localHandle,
-          displayName: localDisplayName,
-        });
-      });
-
-      socket.on('disconnect', () => {
-        setSignalingConnected(false);
-      });
-
-      socket.on('room:peers', (peersList: P2PRoomPeer[]) => {
-        const others = (peersList || []).filter((p) => p.peerId !== peerId);
-        setRoomPeers(others);
-        if (others.length > 0) {
-          setRtcState('connected');
-          const shouldOffer = others.some((p) => peerId < p.peerId);
-          if (
-            shouldOffer &&
-            (!dataChannelRef.current || dataChannelRef.current.readyState !== 'open')
-          ) {
-            initiateWebRtcHandshake(false);
-          }
-        }
-      });
-
-      socket.on('webrtc:offer', async (payload: any) => {
-        if (!payload || payload.fromPeerId === peerId) return;
+      const connectSocketIoIfSupported = async () => {
         try {
-          const pc = createPeerConnection(payload.fromPeerId);
-          await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          socket?.emit('webrtc:answer', {
-            roomId: cleanRoom,
-            fromPeerId: peerId,
-            toPeerId: payload.fromPeerId,
-            sdp: pc.localDescription,
+          const healthRes = await fetch('/api/v1/health', {
+            method: 'GET',
+            cache: 'no-store',
+            signal: runtimeAbort?.signal,
           });
+          const ct = healthRes.headers.get('content-type') || '';
+          if (!healthRes.ok || !ct.includes('application/json')) {
+            if (!effectDisposed) setSignalingConnected(false);
+            return;
+          }
+          const healthData = await healthRes.json();
+          if (healthData?.runtime === 'vercel-serverless' || healthData?.runtime !== 'node-express') {
+            if (!effectDisposed) setSignalingConnected(false);
+            return;
+          }
         } catch {
-          // Ignore glare
+          if (!effectDisposed) setSignalingConnected(false);
+          return;
         }
-      });
 
-      socket.on('webrtc:answer', async (payload: any) => {
-        if (!payload || payload.fromPeerId === peerId) return;
-        try {
-          const pc = peerConnRef.current;
-          if (pc && pc.signalingState === 'have-local-offer') {
-            await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+        if (effectDisposed) return;
+
+        socket = io({
+          path: '/socket.io',
+          transports: ['websocket', 'polling'],
+          reconnection: true,
+          reconnectionAttempts: 10,
+          reconnectionDelay: 1500,
+        });
+        socketRef.current = socket;
+
+        socket.on('connect', () => {
+          setSignalingConnected(true);
+          setRtcState((prev) => (prev === 'disconnected' ? 'signaling' : prev));
+          socket?.emit('room:join', {
+            roomId: cleanRoom,
+            peerId,
+            handle: localHandle,
+            displayName: localDisplayName,
+          });
+        });
+
+        socket.on('disconnect', () => {
+          setSignalingConnected(false);
+        });
+
+        socket.on('room:peers', (peersList: P2PRoomPeer[]) => {
+          const others = (peersList || []).filter((p) => p.peerId !== peerId);
+          setRoomPeers(others);
+          if (others.length > 0) {
             setRtcState('connected');
+            const shouldOffer = others.some((p) => peerId < p.peerId);
+            if (
+              shouldOffer &&
+              (!dataChannelRef.current || dataChannelRef.current.readyState !== 'open')
+            ) {
+              initiateWebRtcHandshake(false);
+            }
           }
-        } catch {
-          // Ignore
-        }
-      });
+        });
 
-      socket.on('webrtc:ice-candidate', async (payload: any) => {
-        if (!payload || payload.fromPeerId === peerId) return;
-        try {
-          const pc = peerConnRef.current;
-          if (pc && payload.candidate) {
-            await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+        socket.on('webrtc:offer', async (payload: any) => {
+          if (!payload || payload.fromPeerId === peerId) return;
+          try {
+            const pc = createPeerConnection(payload.fromPeerId);
+            await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            socket?.emit('webrtc:answer', {
+              roomId: cleanRoom,
+              fromPeerId: peerId,
+              toPeerId: payload.fromPeerId,
+              sdp: pc.localDescription,
+            });
+          } catch {
+            // Ignore glare
           }
-        } catch {
-          // Ignore
-        }
-      });
+        });
 
-      socket.on('p2p:encrypted-packet', (packet: P2PWirePacket) => {
-        handleWirePacket(packet);
-      });
+        socket.on('webrtc:answer', async (payload: any) => {
+          if (!payload || payload.fromPeerId === peerId) return;
+          try {
+            const pc = peerConnRef.current;
+            if (pc && pc.signalingState === 'have-local-offer') {
+              await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+              setRtcState('connected');
+            }
+          } catch {
+            // Ignore
+          }
+        });
+
+        socket.on('webrtc:ice-candidate', async (payload: any) => {
+          if (!payload || payload.fromPeerId === peerId) return;
+          try {
+            const pc = peerConnRef.current;
+            if (pc && payload.candidate) {
+              await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+            }
+          } catch {
+            // Ignore
+          }
+        });
+
+        socket.on('p2p:encrypted-packet', (packet: P2PWirePacket) => {
+          handleWirePacket(packet);
+        });
+      };
+
+      void connectSocketIoIfSupported();
     } else {
       setSignalingConnected(false);
     }
 
     return () => {
+      effectDisposed = true;
+      runtimeAbort?.abort();
       if (bc) {
         bc.close();
         broadcastRef.current = null;

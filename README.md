@@ -47,15 +47,17 @@ Nerve is an encrypted peer-to-peer (P2P) developer workspace with a built-in **N
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, Lucide Icons, D3.js
 - **Realtime & Crypto**: WebRTC (`RTCDataChannel`), Socket.IO, Web Crypto API (`PBKDF2`, `AES-GCM-256`)
 - **Auth & Persistence**: Firebase Authentication (GitHub, Google, Email/Password) & Cloud Firestore (`users_public`, `github_peers`) with query limits
-- **Backend & Serverless**: Express (`server.ts`) + Vercel Serverless adapter (`api/index.ts`), Nodemailer / Gmail API, `@google/genai`
+- **Backend & Serverless**: Express (`server.ts`) + Vercel Serverless ESM entrypoint (`api/index.mjs`), Nodemailer / Gmail API, `@google/genai`
 
 ---
 
 ## Project Structure
 
 ```text
+├── .github/workflows/
+│   └── firebase-security.yml          # CI workflow for Firestore rules linting & build checks
 ├── api/
-│   └── index.ts                       # Vercel serverless Express entry point
+│   └── index.mjs                      # Vercel serverless Express entry point (bundles server.ts)
 ├── src/
 │   ├── components/
 │   │   ├── ConnectedEmailUsersModal.tsx
@@ -83,11 +85,17 @@ Nerve is an encrypted peer-to-peer (P2P) developer workspace with a built-in **N
 │   │   ├── terminalOutputAnalyzer.ts  # Tag inference & output diagnostics
 │   │   └── thirdPartySsh.ts
 │   ├── App.tsx                        # GitHub-style Workspace shell & Display Board
-│   ├── firebase.ts                    # Firebase Auth & Firestore helpers
+│   ├── firebase.ts                    # Firebase Auth & Firestore helpers (VITE_FIREBASE_* / local fallback)
 │   └── index.css
 ├── server.ts                          # Express REST API, SSRF-guarded probes, Socket.IO & Vite dev server
-├── firestore.rules                    # Firestore security rules
-├── firebase-applet-config.json        # Firebase client configuration
+├── firebase.json                      # Firebase Firestore rules & indexes configuration
+├── firestore.rules                    # Production Firestore security rules
+├── firestore.indexes.json             # Firestore index definitions
+├── firestore.rules.test.ts            # Adversarial payload security test specifications
+├── firebase-blueprint.json            # Firestore data schema blueprint
+├── firebase-applet-config.example.json # Sanitized Firebase config template
+├── security_spec.md                   # Firestore data invariants & security specifications
+├── eslint.config.js                   # ESLint Firebase security rules plugin configuration
 └── vercel.json                        # Vercel build & /api/* rewrite rules
 ```
 
@@ -107,17 +115,27 @@ npm install
 
 ### Environment Variables
 
-Create a `.env` file based on `.env.example` and configure optional server variables as needed:
+Create a `.env` file based on `.env.example` (or configure Environment Variables in Vercel). Sensitive local files (`firebase-applet-config.json`, `.env*`, `walkthrough.md`, `DRAFT_firestore.rules`, `api/_server.mjs`) are excluded via `.gitignore`:
 
 ```env
-GEMINI_API_KEY=""              # Optional: enables live Gemini responses in Nerve Shark
-NERVE_LIVE_API_KEY=""          # Optional: override default live key
-NERVE_TEST_API_KEY=""          # Optional: override default test key
-API_KEY_SECRET_SALT=""         # Optional: HMAC salt for key hashing
-SMTP_HOST=""                   # Optional: SMTP host for verification emails
+GEMINI_API_KEY=""                      # Server-side Gemini API key for Nerve Shark
+API_KEY_SECRET_SALT=""                 # HMAC salt for stateless serverless session keys
+AUTH_PASSWORD_SALT=""                  # Server-side password hashing salt
+NERVE_LIVE_API_KEY=""                  # Optional: fixed Live Bearer key (auto-bootstrapped if unset)
+NERVE_TEST_API_KEY=""                  # Optional: fixed Test Bearer key (auto-bootstrapped if unset)
+SMTP_HOST=""                           # Optional: SMTP host for verification emails
 SMTP_PORT="587"
 SMTP_USER=""
 SMTP_PASS=""
+
+# Vercel / Vite Firebase Client Config (replaces gitignored firebase-applet-config.json)
+VITE_FIREBASE_API_KEY=""
+VITE_FIREBASE_AUTH_DOMAIN=""
+VITE_FIREBASE_PROJECT_ID=""
+VITE_FIREBASE_STORAGE_BUCKET=""
+VITE_FIREBASE_MESSAGING_SENDER_ID=""
+VITE_FIREBASE_APP_ID=""
+VITE_FIREBASE_FIRESTORE_DATABASE_ID=""
 ```
 
 ### Local Development
@@ -128,10 +146,11 @@ Runs the Express API, Socket.IO signaling server, and Vite frontend together on 
 npm run dev
 ```
 
-### Type Check & Production Build
+### Type Check, Rules Lint & Production Build
 
 ```bash
 npm run lint
+npm run rules:lint
 npm run build
 ```
 

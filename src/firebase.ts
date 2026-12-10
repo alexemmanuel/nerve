@@ -1,17 +1,22 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
+import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
 import {
   getAuth,
   GithubAuthProvider,
   GoogleAuthProvider,
-  signInWithPopup,
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword,
-  sendEmailVerification,
-  sendPasswordResetEmail,
-  updateProfile,
-  signOut,
-  onAuthStateChanged,
-  User,
+  signInWithPopup as firebaseSignInWithPopup,
+  createUserWithEmailAndPassword as firebaseCreateUserWithEmailAndPassword,
+  signInWithEmailAndPassword as firebaseSignInWithEmailAndPassword,
+  sendEmailVerification as firebaseSendEmailVerification,
+  sendPasswordResetEmail as firebaseSendPasswordResetEmail,
+  updateProfile as firebaseUpdateProfile,
+  signOut as firebaseSignOut,
+  onAuthStateChanged as firebaseOnAuthStateChanged,
+  type Auth,
+  type AuthProvider,
+  type NextOrObserver,
+  type Unsubscribe,
+  type User,
+  type UserCredential,
 } from 'firebase/auth';
 import {
   getFirestore,
@@ -29,70 +34,117 @@ import {
   updateDoc,
   deleteDoc,
   limit,
+  type Firestore,
 } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
 import { DeveloperPeer } from './data/mockWorkspaceData';
 import { getActiveClientApiKey } from './utils/securityEncoding';
 
-// Always read authDomain directly from imported firebaseConfig
-export const TARGET_AUTH_DOMAIN: string = firebaseConfig.authDomain;
+interface RawFirebaseAppletConfig {
+  projectId?: string;
+  appId?: string;
+  apiKey?: string;
+  authDomain?: string;
+  firestoreDatabaseId?: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  measurementId?: string;
+}
 
-// Resolved configuration directly utilizing firebase-applet-config.json
+// Optional local firebase-applet-config.json (ignored in git; automatically resolved in AI Studio local preview, empty on Vercel clones)
+const localConfigModules = import.meta.glob('../firebase-applet-config.json', {
+  eager: true,
+}) as Record<string, { default?: RawFirebaseAppletConfig }>;
+const localFirebaseConfig: RawFirebaseAppletConfig =
+  Object.values(localConfigModules)[0]?.default || {};
+
+function resolveFirebaseField(envKey: string, localValue?: string): string {
+  const envVal = ((import.meta.env as Record<string, string | undefined>)[envKey] || '').trim();
+  if (envVal) return envVal;
+  return (localValue || '').trim();
+}
+
+const resolvedFirestoreDatabaseId = resolveFirebaseField(
+  'VITE_FIREBASE_FIRESTORE_DATABASE_ID',
+  localFirebaseConfig.firestoreDatabaseId
+);
+
+// Resolved configuration preferring Vercel/Vite VITE_FIREBASE_* environment variables with local config fallback
 const resolvedFirebaseConfig = {
-  ...firebaseConfig,
-  apiKey: firebaseConfig.apiKey,
-  projectId: firebaseConfig.projectId,
-  firestoreDatabaseId:
-    (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
-    'ai-studio-gitsurfacenative-a6673b36-a9a3-4ed1-b52e-1d3c6bf8ad06',
-  authDomain: firebaseConfig.authDomain,
-  appId: firebaseConfig.appId,
-  storageBucket: firebaseConfig.storageBucket,
+  apiKey: resolveFirebaseField('VITE_FIREBASE_API_KEY', localFirebaseConfig.apiKey),
+  authDomain: resolveFirebaseField('VITE_FIREBASE_AUTH_DOMAIN', localFirebaseConfig.authDomain),
+  projectId: resolveFirebaseField('VITE_FIREBASE_PROJECT_ID', localFirebaseConfig.projectId),
+  storageBucket: resolveFirebaseField('VITE_FIREBASE_STORAGE_BUCKET', localFirebaseConfig.storageBucket),
+  messagingSenderId: resolveFirebaseField(
+    'VITE_FIREBASE_MESSAGING_SENDER_ID',
+    localFirebaseConfig.messagingSenderId
+  ),
+  appId: resolveFirebaseField('VITE_FIREBASE_APP_ID', localFirebaseConfig.appId),
+  measurementId: resolveFirebaseField('VITE_FIREBASE_MEASUREMENT_ID', localFirebaseConfig.measurementId),
+  firestoreDatabaseId: resolvedFirestoreDatabaseId,
 };
+
+export const TARGET_AUTH_DOMAIN: string = resolvedFirebaseConfig.authDomain;
+export const isFirebaseConfigured: boolean = Boolean(
+  resolvedFirebaseConfig.apiKey &&
+    resolvedFirebaseConfig.projectId &&
+    resolvedFirebaseConfig.appId &&
+    resolvedFirebaseConfig.projectId !== 'remixed-project-id'
+);
 
 // Silence internal Firestore WebChannel retry console.error messages in restricted iframe/proxy networks
 setLogLevel('silent');
 
-function getOrInitApp() {
+function getOrInitApp(): FirebaseApp | null {
+  if (!isFirebaseConfigured) return null;
   if (getApps().length > 0) {
     const existingApp = getApp();
-    if (existingApp.options) {
+    if (existingApp.options && resolvedFirebaseConfig.authDomain) {
       existingApp.options.authDomain = resolvedFirebaseConfig.authDomain;
     }
     return existingApp;
   }
-  return initializeApp(resolvedFirebaseConfig);
+  return initializeApp({
+    apiKey: resolvedFirebaseConfig.apiKey,
+    authDomain: resolvedFirebaseConfig.authDomain || undefined,
+    projectId: resolvedFirebaseConfig.projectId,
+    storageBucket: resolvedFirebaseConfig.storageBucket || undefined,
+    messagingSenderId: resolvedFirebaseConfig.messagingSenderId || undefined,
+    appId: resolvedFirebaseConfig.appId,
+    ...(resolvedFirebaseConfig.measurementId
+      ? { measurementId: resolvedFirebaseConfig.measurementId }
+      : {}),
+  });
 }
 
 const app = getOrInitApp();
 
-function initDb() {
+function initDb(): Firestore | null {
+  if (!app) return null;
+  const dbId = resolvedFirebaseConfig.firestoreDatabaseId || undefined;
   try {
     return initializeFirestore(
       app,
       {
         experimentalAutoDetectLongPolling: true,
       },
-      resolvedFirebaseConfig.firestoreDatabaseId
+      dbId
     );
   } catch {
-    return getFirestore(app, resolvedFirebaseConfig.firestoreDatabaseId);
+    return dbId ? getFirestore(app, dbId) : getFirestore(app);
   }
 }
 
-export const db = initDb();
-export const auth = getAuth(app);
+export const db = initDb() as Firestore;
+export const auth = (app ? getAuth(app) : null) as Auth;
 
 // Explicitly ensure the Auth instance's internal authDomain configuration matches TARGET_AUTH_DOMAIN
-// so popups and redirects point directly to 'gen-lang-client-0310681320.firebaseapp.com' when running on Vercel
-if ((auth as any)?.config) {
+if (auth && (auth as any)?.config && resolvedFirebaseConfig.authDomain) {
   (auth as any).config.authDomain = resolvedFirebaseConfig.authDomain;
 }
 
 /**
  * Diagnostic test function that verifies if the current Firebase Auth instance
- * is correctly initialized with the provided authDomain from firebase-applet-config.json
- * and logs the full configuration to console for debugging Vercel deployment issues.
+ * is correctly initialized with the configured authDomain.
  */
 export function runFirebaseAuthDiagnostics(): {
   isConfigured: boolean;
@@ -102,14 +154,25 @@ export function runFirebaseAuthDiagnostics(): {
   projectId: string;
   isVercel: boolean;
 } {
-  const expectedAuthDomain = firebaseConfig.authDomain;
+  const expectedAuthDomain = resolvedFirebaseConfig.authDomain;
   const appOptionsAuthDomain = (app?.options as any)?.authDomain || '';
   const actualAuthDomain = (auth as any)?.config?.authDomain || appOptionsAuthDomain || '';
-  const isConfigured = actualAuthDomain === expectedAuthDomain;
+  const isConfigured = isFirebaseConfigured && actualAuthDomain === expectedAuthDomain;
   const isVercel =
     typeof window !== 'undefined' &&
     (window.location.hostname.includes('vercel.app') ||
       window.location.hostname.endsWith('.vercel.app'));
+
+  if (!isFirebaseConfigured) {
+    return {
+      isConfigured: false,
+      expectedAuthDomain,
+      actualAuthDomain,
+      appOptionsAuthDomain,
+      projectId: resolvedFirebaseConfig.projectId,
+      isVercel,
+    };
+  }
 
   console.groupCollapsed(
     `[Firebase Auth Diagnostic] ${isConfigured ? '✓ AuthDomain Synchronized' : '⚠ AuthDomain Discrepancy'}`
@@ -119,7 +182,7 @@ export function runFirebaseAuthDiagnostics(): {
   console.log('Firebase Auth instance config.authDomain:', actualAuthDomain);
   console.log('Current Hostname:', typeof window !== 'undefined' ? window.location.hostname : 'SSR/Node');
   console.log('Running on Vercel Host:', isVercel);
-  console.log('Project ID:', firebaseConfig.projectId);
+  console.log('Project ID:', resolvedFirebaseConfig.projectId);
   if (!isConfigured) {
     console.warn(
       `[Firebase Auth Diagnostic] Expected authDomain "${expectedAuthDomain}", but found "${actualAuthDomain}". OAuth popups may fail on Vercel if domains mismatch.`
@@ -136,13 +199,71 @@ export function runFirebaseAuthDiagnostics(): {
     expectedAuthDomain,
     actualAuthDomain,
     appOptionsAuthDomain,
-    projectId: firebaseConfig.projectId,
+    projectId: resolvedFirebaseConfig.projectId,
     isVercel,
   };
 }
 
 // Run diagnostic check on initialization
 runFirebaseAuthDiagnostics();
+
+function requireFirebaseAuth(authInst?: Auth | null): Auth {
+  const target = authInst || auth;
+  if (!isFirebaseConfigured || !target) {
+    throw new Error(
+      'Firebase is not configured for this deployment. Add VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, VITE_FIREBASE_PROJECT_ID, and VITE_FIREBASE_APP_ID to your Vercel environment variables.'
+    );
+  }
+  return target;
+}
+
+const signInWithPopup = (authInst: Auth, provider: AuthProvider): Promise<UserCredential> =>
+  firebaseSignInWithPopup(requireFirebaseAuth(authInst), provider);
+
+const createUserWithEmailAndPassword = (
+  authInst: Auth,
+  email: string,
+  password: string
+): Promise<UserCredential> =>
+  firebaseCreateUserWithEmailAndPassword(requireFirebaseAuth(authInst), email, password);
+
+const signInWithEmailAndPassword = (
+  authInst: Auth,
+  email: string,
+  password: string
+): Promise<UserCredential> =>
+  firebaseSignInWithEmailAndPassword(requireFirebaseAuth(authInst), email, password);
+
+const sendEmailVerification = (user: User): Promise<void> =>
+  firebaseSendEmailVerification(user);
+
+const sendPasswordResetEmail = (authInst: Auth, email: string): Promise<void> =>
+  firebaseSendPasswordResetEmail(requireFirebaseAuth(authInst), email);
+
+const updateProfile = (
+  user: User,
+  profile: { displayName?: string | null; photoURL?: string | null }
+): Promise<void> => firebaseUpdateProfile(user, profile);
+
+const signOut = (authInst: Auth): Promise<void> => {
+  if (!isFirebaseConfigured || !authInst) return Promise.resolve();
+  return firebaseSignOut(authInst);
+};
+
+const onAuthStateChanged = (
+  authInst: Auth,
+  nextOrObserver: NextOrObserver<User>
+): Unsubscribe => {
+  if (!isFirebaseConfigured || !authInst) {
+    if (typeof nextOrObserver === 'function') {
+      nextOrObserver(null);
+    } else if (nextOrObserver && typeof nextOrObserver.next === 'function') {
+      nextOrObserver.next(null);
+    }
+    return () => {};
+  }
+  return firebaseOnAuthStateChanged(authInst, nextOrObserver);
+};
 
 /**
  * Formats authentication error messages with actionable troubleshooting guidance,
@@ -205,12 +326,14 @@ let isSigningInWithGoogle = false;
 let cachedGmailAccessToken: string | null = null;
 let cachedGitHubAccessToken: string | null = null;
 
-onAuthStateChanged(auth, (user: User | null) => {
-  if (!user && !isSigningInWithGoogle) {
-    cachedGmailAccessToken = null;
-    cachedGitHubAccessToken = null;
-  }
-});
+if (isFirebaseConfigured && auth) {
+  onAuthStateChanged(auth, (user: User | null) => {
+    if (!user && !isSigningInWithGoogle) {
+      cachedGmailAccessToken = null;
+      cachedGitHubAccessToken = null;
+    }
+  });
+}
 
 export async function signInWithGoogleForGmail(): Promise<{
   user: User;
@@ -219,7 +342,7 @@ export async function signInWithGoogleForGmail(): Promise<{
 }> {
   try {
     isSigningInWithGoogle = true;
-    const result = await signInWithPopup(auth, googleProvider);
+    const result = await signInWithPopup(requireFirebaseAuth(auth), googleProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Failed to obtain Gmail OAuth access token from Google Sign-In.');
@@ -305,13 +428,13 @@ export function handleFirestoreError(
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified,
+      isAnonymous: auth?.currentUser?.isAnonymous,
+      tenantId: auth?.currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        auth?.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -325,6 +448,7 @@ export function handleFirestoreError(
 
 // Validate connection to Firestore on boot
 async function testConnection() {
+  if (!isFirebaseConfigured || !db) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -337,7 +461,9 @@ async function testConnection() {
     }
   }
 }
-testConnection();
+if (isFirebaseConfigured && db) {
+  testConnection();
+}
 
 // Fetch a real GitHub profile from public GitHub API (via backend proxy or direct)
 export async function fetchRealGitHubUserProfile(username: string): Promise<DeveloperPeer> {
@@ -421,6 +547,7 @@ export async function syncAuthenticatedUserAndPeers(
   user: User,
   _githubHandleInput?: string
 ): Promise<DeveloperPeer[]> {
+  if (!isFirebaseConfigured || !db) return [];
   const uid = user.uid;
 
   // Load user's saved GitHub peers from Firestore
@@ -474,7 +601,7 @@ export async function addRealGitHubPeerToFirestore(
   githubUsername: string
 ): Promise<DeveloperPeer> {
   const peer = await fetchRealGitHubUserProfile(githubUsername);
-  if (user) {
+  if (user && isFirebaseConfigured && db) {
     const uid = user.uid;
     const peerDocId = `${uid}_${peer.handle.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120);
     try {
@@ -505,7 +632,7 @@ export async function updateGitHubPeerFollowInFirestore(
   peer: DeveloperPeer,
   youFollowThem: boolean
 ): Promise<void> {
-  if (!user) return;
+  if (!user || !isFirebaseConfigured || !db) return;
   const peerDocId = `${user.uid}_${peer.handle.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120);
   try {
     await updateDoc(doc(db, 'github_peers', peerDocId), {
@@ -523,7 +650,7 @@ export async function deleteGitHubPeerFromFirestore(
   user: User | null,
   peerHandle: string
 ): Promise<void> {
-  if (!user) return;
+  if (!user || !isFirebaseConfigured || !db) return;
   const cleanHandle = peerHandle.trim().replace(/^@/, '');
   const peerDocId = `${user.uid}_${cleanHandle.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120);
   try {
@@ -984,6 +1111,7 @@ export async function verifyAndPullGitHubProfile(
 export async function fetchUserProfileFromFirestore(
   user: User
 ): Promise<Partial<NerveUserProfile> | null> {
+  if (!isFirebaseConfigured || !db) return null;
   const userDocPath = `users_public/${user.uid}`;
   try {
     const snap = await getDoc(doc(db, 'users_public', user.uid));
@@ -1072,7 +1200,7 @@ export async function saveUserProfileToFirestore(
   }
 
   // Never fabricate a fallback handle; only persist users_public when a real handle & name exist
-  if (!safeGithubHandle || !safeDisplayName || !safeAvatarUrl) {
+  if (!safeGithubHandle || !safeDisplayName || !safeAvatarUrl || !isFirebaseConfigured || !db) {
     return;
   }
 

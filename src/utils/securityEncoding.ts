@@ -134,7 +134,7 @@ export function getEnvEncodedStorage(storageKey: string, fallbackDefault = ''): 
 
 /**
  * Masks a secret key for visual display, revealing only prefix and suffix.
- * Example: 'nrve_live_9a4f21b77c3e410a8809e6c1e95f1234' -> 'nrve_live_••••••••••••••••••••••••1234'
+ * Example: 'nrve_live_xxxxxxxxxxxxxxxxxxxx1234' -> 'nrve_live_••••••••••••••••••••1234'
  */
 export function maskSecretKey(key: string, visiblePrefix = 10, visibleSuffix = 4): string {
   if (!key) return '';
@@ -162,8 +162,12 @@ export function formatAsEnvEntry(varName: string, secretValue: string, isExport 
 // Persistent API Key Hydration Manager
 // ============================================================================
 
-export const DEFAULT_LIVE_API_KEY = 'nrve_live_9a4f21b77c3e410a8809e6c1e95f1234';
-export const DEFAULT_TEST_API_KEY = 'nrve_test_4c8e19d02f7a431b9910f7d2f06a5678';
+export const DEFAULT_LIVE_API_KEY = (
+  (import.meta.env as Record<string, string | undefined>).VITE_NERVE_LIVE_API_KEY || ''
+).trim();
+export const DEFAULT_TEST_API_KEY = (
+  (import.meta.env as Record<string, string | undefined>).VITE_NERVE_TEST_API_KEY || ''
+).trim();
 export const LIVE_API_KEY_STORAGE_KEY = 'nerve_enc_live_api_key_v1';
 export const TEST_API_KEY_STORAGE_KEY = 'nerve_enc_test_api_key_v1';
 
@@ -181,23 +185,66 @@ export function setPersistedApiKey(environment: 'live' | 'test', key: string): v
 }
 
 /**
- * Hydrates an API key from localStorage, falling back to built-in default.
+ * Hydrates an API key from localStorage, falling back to configured environment key.
  */
 export function getPersistedApiKey(environment: 'live' | 'test', fallback?: string): string {
   const storageKey = environment === 'live' ? LIVE_API_KEY_STORAGE_KEY : TEST_API_KEY_STORAGE_KEY;
-  const defaultVal = fallback || (environment === 'live' ? DEFAULT_LIVE_API_KEY : DEFAULT_TEST_API_KEY);
+  const defaultVal =
+    fallback || (environment === 'live' ? DEFAULT_LIVE_API_KEY : DEFAULT_TEST_API_KEY);
   return getEnvEncodedStorage(storageKey, defaultVal);
 }
 
 /**
- * Hydrates API keys from localStorage automatically on application boot
- * so the user is never prompted for them on page reload.
+ * Hydrates API keys from localStorage automatically on application boot.
  */
 export function hydratePersistedApiKeys(): PersistedApiKeys {
   return {
     liveApiKey: getPersistedApiKey('live', DEFAULT_LIVE_API_KEY),
     testApiKey: getPersistedApiKey('test', DEFAULT_TEST_API_KEY),
   };
+}
+
+let pendingBootstrapPromise: Promise<PersistedApiKeys> | null = null;
+
+/**
+ * Ensures active session Live/Test keys are available when VITE_NERVE_* env vars are omitted.
+ */
+export async function ensureWorkspaceApiKeysBootstrapped(): Promise<PersistedApiKeys> {
+  const current = hydratePersistedApiKeys();
+  if (current.liveApiKey && current.testApiKey) {
+    return current;
+  }
+  if (pendingBootstrapPromise) {
+    return pendingBootstrapPromise;
+  }
+  pendingBootstrapPromise = (async () => {
+    try {
+      const res = await fetch('/api/v1/keys/workspace-bootstrap', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = await res.json();
+        const nextLive =
+          current.liveApiKey || (typeof data?.liveApiKey === 'string' ? data.liveApiKey.trim() : '');
+        const nextTest =
+          current.testApiKey || (typeof data?.testApiKey === 'string' ? data.testApiKey.trim() : '');
+        if (nextLive) setPersistedApiKey('live', nextLive);
+        if (nextTest) setPersistedApiKey('test', nextTest);
+        return { liveApiKey: nextLive, testApiKey: nextTest };
+      }
+    } catch {
+      // Non-fatal in offline/static mode
+    } finally {
+      pendingBootstrapPromise = null;
+    }
+    return current;
+  })();
+  return pendingBootstrapPromise;
 }
 
 /**

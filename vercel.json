@@ -1,13 +1,21 @@
 {
-  "buildCommand": "vite build",
+  "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "framework": "vite",
   "functions": {
-    "api/**/*.ts": {
+    "api/index.mjs": {
       "maxDuration": 60
     }
   },
   "rewrites": [
+    {
+      "source": "/api",
+      "destination": "/api/index.mjs"
+    },
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index.mjs?__nerve_path=$1"
+    },
     {
       "source": "/((?!api(?:/|$)).*)",
       "destination": "/index.html"

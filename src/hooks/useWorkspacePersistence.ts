@@ -3,6 +3,7 @@ import {
   encodeEnvSecret,
   decodeEnvSecret,
   hydratePersistedApiKeys,
+  ensureWorkspaceApiKeysBootstrapped,
   setPersistedApiKey,
   DEFAULT_LIVE_API_KEY,
   DEFAULT_TEST_API_KEY,
@@ -138,6 +139,28 @@ export function useWorkspacePersistence() {
       console.error('Failed to save workspace context to localStorage:', err);
     }
   }, [persisted]);
+
+  useEffect(() => {
+    if (persisted.liveApiKey && persisted.testApiKey) return;
+    let active = true;
+    void ensureWorkspaceApiKeysBootstrapped().then((bootstrapped) => {
+      if (!active) return;
+      if (!bootstrapped.liveApiKey && !bootstrapped.testApiKey) return;
+      setPersisted((prev) => {
+        const nextLive = prev.liveApiKey || bootstrapped.liveApiKey;
+        const nextTest = prev.testApiKey || bootstrapped.testApiKey;
+        if (nextLive === prev.liveApiKey && nextTest === prev.testApiKey) return prev;
+        return {
+          ...prev,
+          liveApiKey: nextLive,
+          testApiKey: nextTest,
+        };
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [persisted.liveApiKey, persisted.testApiKey]);
 
   const setActiveRepoKey = (val: string | ((prev: string) => string)) => {
     setPersisted((prev) => ({

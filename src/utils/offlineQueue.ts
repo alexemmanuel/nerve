@@ -164,7 +164,7 @@ export async function flushOfflineQueueToBackend(
     const contentType = res.headers.get('content-type') || '';
     if (res.ok && contentType.includes('application/json')) {
       const data = await res.json();
-      serverProcessed = !!data.success;
+      serverProcessed = Boolean(data?.success || data?.status === 'FLUSHED');
     }
   } catch {
     serverProcessed = false;

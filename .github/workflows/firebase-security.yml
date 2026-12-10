@@ -1,0 +1,67 @@
+name: Firebase Security & Vercel Build Verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'firestore.rules'
+      - 'firestore.indexes.json'
+      - 'firebase.json'
+      - 'firebase-blueprint.json'
+      - 'firestore.rules.test.ts'
+      - 'eslint.config.js'
+      - 'src/firebase.ts'
+      - 'package.json'
+      - '.github/workflows/firebase-security.yml'
+  pull_request:
+    paths:
+      - 'firestore.rules'
+      - 'firestore.indexes.json'
+      - 'firebase.json'
+      - 'firebase-blueprint.json'
+      - 'firestore.rules.test.ts'
+      - 'eslint.config.js'
+      - 'src/firebase.ts'
+      - 'package.json'
+
+jobs:
+  verify-rules-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Lint Firestore Security Rules
+        run: npm run rules:lint
+
+      - name: Validate TypeScript & Firebase Schema
+        run: |
+          npm run lint
+          node -e "JSON.parse(require('fs').readFileSync('firebase.json','utf8')); JSON.parse(require('fs').readFileSync('firebase-blueprint.json','utf8')); JSON.parse(require('fs').readFileSync('firestore.indexes.json','utf8'));"
+
+      - name: Build Frontend & Serverless Bundle
+        run: npm run build
+
+  deploy-firestore-rules:
+    needs: verify-rules-and-build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.FIREBASE_SERVICE_ACCOUNT != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy Firestore Security Rules
+        uses: w9jds/firebase-action@master
+        with:
+          args: deploy --only firestore:rules,firestore:indexes
+        env:
+          GCP_SA_KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}

@@ -786,7 +786,15 @@ export default function App() {
       const saved = localStorage.getItem('nerve_starred_repos_v1');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed === 'object') return parsed;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const sanitized: Record<string, boolean> = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof k === 'string' && typeof v === 'boolean') {
+              sanitized[k] = v;
+            }
+          }
+          return sanitized;
+        }
       }
     } catch {
       // Ignore storage error
@@ -825,7 +833,19 @@ export default function App() {
       const saved = localStorage.getItem('nerve_chat_drafts_v1');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) {
+          return parsed.filter(
+            (item: any): item is ChatDraftItem =>
+              Boolean(
+                item &&
+                  typeof item === 'object' &&
+                  typeof item.id === 'string' &&
+                  typeof item.channelKey === 'string' &&
+                  typeof item.channelLabel === 'string' &&
+                  Array.isArray(item.messages)
+              )
+          );
+        }
       }
     } catch {
       // Ignore storage error
@@ -846,7 +866,23 @@ export default function App() {
       const saved = localStorage.getItem('nerve_p2p_messages_by_peer_v1');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed === 'object') return parsed;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const sanitized: Record<string, ChatMessage[]> = {};
+          for (const [peerKey, msgList] of Object.entries(parsed)) {
+            if (typeof peerKey === 'string' && Array.isArray(msgList)) {
+              sanitized[peerKey] = msgList.filter(
+                (msg: any): msg is ChatMessage =>
+                  Boolean(
+                    msg &&
+                      typeof msg === 'object' &&
+                      typeof msg.id === 'string' &&
+                      typeof msg.text === 'string'
+                  )
+              );
+            }
+          }
+          return sanitized;
+        }
       }
     } catch {
       // Ignore storage error
@@ -981,9 +1017,11 @@ export default function App() {
   const [confirmDeleteMessageId, setConfirmDeleteMessageId] = useState<string | null>(null);
   const [chatMessageSearchQuery, setChatMessageSearchQuery] = useState<string>('');
   const [p2pRoomId, setP2pRoomId] = useState<string>('nerve-core-room');
-  const [p2pPassphrase, setP2pPassphrase] = useState<string>(() =>
-    getEnvEncodedStorage('nerve_p2p_passphrase', 'nerve-aes-256-secret-key')
-  );
+  const [p2pPassphrase, setP2pPassphrase] = useState<string>(() => {
+    const existing = getEnvEncodedStorage('nerve_p2p_passphrase', '');
+    if (existing) return existing;
+    return `nerve-${generateRandomHex(12)}`;
+  });
 
   useEffect(() => {
     setEnvEncodedStorage('nerve_p2p_passphrase', p2pPassphrase);
@@ -1160,8 +1198,8 @@ export default function App() {
     return 'dark';
   });
 
-  // Live Codespace Resource Usage Indicator (CPU % & Memory MB updating every few seconds while process is running)
-  const [codespaceProcessActive, setCodespaceProcessActive] = useState<boolean>(true);
+  // Live Codespace Resource Usage Indicator (CPU % & Memory MB updating while process is actively running)
+  const [codespaceProcessActive, setCodespaceProcessActive] = useState<boolean>(false);
   const [codespaceResourceMetrics, setCodespaceResourceMetrics] = useState<{
     cpuPercent: number;
     memoryMb: number;
@@ -1176,7 +1214,19 @@ export default function App() {
       const raw = localStorage.getItem('nerve_terminal_macros_v1');
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) {
+          const valid = parsed.filter(
+            (m: any): m is TerminalMacro =>
+              Boolean(
+                m &&
+                  typeof m === 'object' &&
+                  typeof m.id === 'string' &&
+                  typeof m.label === 'string' &&
+                  typeof m.command === 'string'
+              )
+          );
+          if (valid.length > 0) return valid;
+        }
       }
     } catch {
       // Ignore storage error
@@ -4925,7 +4975,7 @@ export default function App() {
       clearTimeout(codespaceProcessTimerRef.current);
     }
     codespaceProcessTimerRef.current = setTimeout(() => {
-      setCodespaceProcessActive(true);
+      setCodespaceProcessActive(false);
     }, 12000);
 
     // Record command in terminal history for Up/Down arrow navigation & live suggestion engine

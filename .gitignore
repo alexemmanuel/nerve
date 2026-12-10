@@ -4,7 +4,21 @@ dist/
 coverage/
 .DS_Store
 *.log
-.env*
+.vercel/
+.env
+.env.*
 !.env.example
 public/assets/
 
+# Firebase local config, secrets, draft rules, and CLI logs/caches
+firebase-applet-config.json
+.firebaserc
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+DRAFT_firestore.rules
+
+# Internal audit walkthroughs & generated serverless build output
+walkthrough.md
+api/_server.mjs

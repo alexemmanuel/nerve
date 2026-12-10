@@ -49,10 +49,30 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-// Normalize request URL in serverless runtimes if Vercel routes strip the leading /api prefix
+// Normalize request URL in serverless runtimes when Vercel rewrites /api/* -> /api/index.mjs?__nerve_path=*
 app.use((req: Request, _res: Response, next: NextFunction) => {
-  if (!req.url.startsWith('/api') && (req.url.startsWith('/v1') || req.url === '/health' || req.url.startsWith('/health'))) {
-    req.url = `/api${req.url}`;
+  try {
+    const parsedUrl = new URL(req.url, 'http://localhost');
+    if (parsedUrl.searchParams.has('__nerve_path')) {
+      const rawSubpath = (parsedUrl.searchParams.get('__nerve_path') || '').replace(/^\/+/, '');
+      parsedUrl.searchParams.delete('__nerve_path');
+      const remainingQuery = parsedUrl.searchParams.toString();
+      const targetPath = rawSubpath ? `/api/${rawSubpath}` : '/api';
+      req.url = remainingQuery ? `${targetPath}?${remainingQuery}` : targetPath;
+      if (req.query && '__nerve_path' in req.query) {
+        delete (req.query as Record<string, unknown>).__nerve_path;
+      }
+    } else if (parsedUrl.pathname === '/api/index' || parsedUrl.pathname === '/api/index.mjs') {
+      const remainingQuery = parsedUrl.searchParams.toString();
+      req.url = remainingQuery ? `/api?${remainingQuery}` : '/api';
+    } else if (
+      !parsedUrl.pathname.startsWith('/api') &&
+      (parsedUrl.pathname.startsWith('/v1') || parsedUrl.pathname === '/health' || parsedUrl.pathname.startsWith('/health/'))
+    ) {
+      req.url = `/api${req.url}`;
+    }
+  } catch {
+    // Keep original req.url if URL parsing fails
   }
   next();
 });
@@ -266,40 +286,85 @@ const ALL_NERVE_ECOSYSTEM_SCOPES: string[] = [
 const NERVE_CONTACT_EMAIL = 'nervep2p@gmail.com';
 
 // Security & Cryptographic Salts configured from environment variables (Server-side only)
-const API_KEY_SECRET_SALT = process.env.API_KEY_SECRET_SALT || process.env.AUTH_SECRET_SALT || 'nerve-salt';
-const AUTH_PASSWORD_SALT = process.env.AUTH_PASSWORD_SALT || process.env.AUTH_SECRET_SALT || 'nerve-auth-salt';
+const API_KEY_SECRET_SALT =
+  (process.env.API_KEY_SECRET_SALT || process.env.AUTH_SECRET_SALT || '').trim() ||
+  crypto.randomBytes(32).toString('hex');
+const AUTH_PASSWORD_SALT =
+  (process.env.AUTH_PASSWORD_SALT || process.env.AUTH_SECRET_SALT || '').trim() ||
+  crypto.randomBytes(32).toString('hex');
 
-// Preload standard developer registry so any public handle works out-of-the-box
+function signWorkspaceApiKey(mode: 'live' | 'test'): string {
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const payload = `nrve_${mode}_ws_${nonce}`;
+  const sig = crypto
+    .createHmac('sha256', API_KEY_SECRET_SALT)
+    .update(payload)
+    .digest('hex')
+    .slice(0, 24);
+  return `${payload}.${sig}`;
+}
+
+function verifySignedWorkspaceApiKey(rawKey: string): ApiKeyRecord | null {
+  const match = /^nrve_(live|test)_ws_([a-f0-9]{24})\.([a-f0-9]{24})$/.exec(rawKey);
+  if (!match) return null;
+  const mode = match[1] as 'live' | 'test';
+  const payload = `nrve_${mode}_ws_${match[2]}`;
+  const expectedSig = crypto
+    .createHmac('sha256', API_KEY_SECRET_SALT)
+    .update(payload)
+    .digest('hex')
+    .slice(0, 24);
+  const actualBuf = Buffer.from(match[3], 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+    return null;
+  }
+  return {
+    keyId: `key_${mode}_ws_${match[2].slice(0, 8)}`,
+    name: mode === 'live' ? 'Workspace Live Session Key' : 'Workspace Test Session Key',
+    environment: mode,
+    keyPrefix: rawKey.slice(0, 14),
+    secretHash: crypto.createHmac('sha256', API_KEY_SECRET_SALT).update(rawKey).digest('hex'),
+    ownerOrg: 'universal-workspace',
+    createdAt: new Date().toISOString(),
+    rateLimitPerMinute: mode === 'live' ? 1200 : 600,
+    scopes: [...ALL_NERVE_ECOSYSTEM_SCOPES],
+  };
+}
+
+// Seed configured API keys from server environment variables when present (never hardcode secrets in source)
 function seedInitialData() {
   const salt = API_KEY_SECRET_SALT;
 
-  // Default Live Mode API Key (Configurable via NERVE_LIVE_API_KEY environment variable)
-  const defaultLiveKey = process.env.NERVE_LIVE_API_KEY || 'nrve_live_9a4f21b77c3e410a8809e6c1e95f1234';
-  API_KEYS_STORE.set(defaultLiveKey, {
-    keyId: 'key_live_default_01',
-    name: 'Default Live Production Key',
-    environment: 'live',
-    keyPrefix: defaultLiveKey.slice(0, 14),
-    secretHash: crypto.createHmac('sha256', salt).update(defaultLiveKey).digest('hex'),
-    ownerOrg: 'universal-workspace',
-    createdAt: new Date().toISOString(),
-    rateLimitPerMinute: 1200,
-    scopes: [...ALL_NERVE_ECOSYSTEM_SCOPES],
-  });
+  const envLiveKey = (process.env.NERVE_LIVE_API_KEY || '').trim();
+  if (envLiveKey) {
+    API_KEYS_STORE.set(envLiveKey, {
+      keyId: 'key_live_env_01',
+      name: 'Configured Live Production Key',
+      environment: 'live',
+      keyPrefix: envLiveKey.slice(0, 14),
+      secretHash: crypto.createHmac('sha256', salt).update(envLiveKey).digest('hex'),
+      ownerOrg: 'universal-workspace',
+      createdAt: new Date().toISOString(),
+      rateLimitPerMinute: 1200,
+      scopes: [...ALL_NERVE_ECOSYSTEM_SCOPES],
+    });
+  }
 
-  // Default Test Mode API Key (Configurable via NERVE_TEST_API_KEY environment variable)
-  const defaultTestKey = process.env.NERVE_TEST_API_KEY || 'nrve_test_4c8e19d02f7a431b9910f7d2f06a5678';
-  API_KEYS_STORE.set(defaultTestKey, {
-    keyId: 'key_test_default_01',
-    name: 'Default Test Sandbox Key',
-    environment: 'test',
-    keyPrefix: defaultTestKey.slice(0, 14),
-    secretHash: crypto.createHmac('sha256', salt).update(defaultTestKey).digest('hex'),
-    ownerOrg: 'universal-workspace',
-    createdAt: new Date().toISOString(),
-    rateLimitPerMinute: 600,
-    scopes: [...ALL_NERVE_ECOSYSTEM_SCOPES],
-  });
+  const envTestKey = (process.env.NERVE_TEST_API_KEY || '').trim();
+  if (envTestKey) {
+    API_KEYS_STORE.set(envTestKey, {
+      keyId: 'key_test_env_01',
+      name: 'Configured Test Sandbox Key',
+      environment: 'test',
+      keyPrefix: envTestKey.slice(0, 14),
+      secretHash: crypto.createHmac('sha256', salt).update(envTestKey).digest('hex'),
+      ownerOrg: 'universal-workspace',
+      createdAt: new Date().toISOString(),
+      rateLimitPerMinute: 600,
+      scopes: [...ALL_NERVE_ECOSYSTEM_SCOPES],
+    });
+  }
 }
 
 seedInitialData();
@@ -354,7 +419,7 @@ function authenticateApiKey(req: Request, res: Response, next: NextFunction) {
     });
   }
 
-  const keyRecord = API_KEYS_STORE.get(rawKey);
+  const keyRecord = API_KEYS_STORE.get(rawKey) || verifySignedWorkspaceApiKey(rawKey);
   if (!keyRecord) {
     return res.status(401).json({
       error: 'UNAUTHORIZED_API_KEY',
@@ -542,6 +607,38 @@ app.get('/api/v1/health', async (req, res) => {
     geminiKeyPrefix,
     ...(geminiLiveProbe ? { geminiLiveProbe } : {}),
     timestamp: new Date().toISOString(),
+  });
+});
+
+// Same-origin Workspace Session Key Bootstrap (issues runtime keys when static env keys are unset)
+app.post('/api/v1/keys/workspace-bootstrap', (req, res) => {
+  if ((process.env.NERVE_LIVE_API_KEY || '').trim()) {
+    return res.status(403).json({
+      error: 'STATIC_ENV_KEY_CONFIGURED',
+      message: 'Static server API key is configured. Set matching VITE_NERVE_LIVE_API_KEY or supply Authorization: Bearer <key>.',
+    });
+  }
+
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  const requestedWith = String(req.headers['x-requested-with'] || '');
+  if (secFetchSite === 'cross-site' || !requestedWith) {
+    return res.status(403).json({
+      error: 'FORBIDDEN_BOOTSTRAP_ORIGIN',
+      message: 'Workspace bootstrap requires a same-origin browser request.',
+    });
+  }
+
+  const liveApiKey = signWorkspaceApiKey('live');
+  const testApiKey = signWorkspaceApiKey('test');
+  const liveRecord = verifySignedWorkspaceApiKey(liveApiKey);
+  const testRecord = verifySignedWorkspaceApiKey(testApiKey);
+  if (liveRecord) API_KEYS_STORE.set(liveApiKey, liveRecord);
+  if (testRecord) API_KEYS_STORE.set(testApiKey, testRecord);
+
+  res.status(200).json({
+    protocol: 'nerve.workspace.bootstrap.v1',
+    liveApiKey,
+    testApiKey,
   });
 });
 
@@ -1414,16 +1511,47 @@ app.post('/api/v1/pull-requests/diff', authenticateApiKey, async (req, res) => {
   });
 });
 
+function getServerFirebaseRuntimeMetadata(): {
+  projectId: string;
+  firestoreDatabaseId: string;
+  authDomain: string;
+} {
+  let localCfg: Record<string, string> = {};
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      localCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) || {};
+    }
+  } catch {
+    // Optional local file
+  }
+  const projectId =
+    (process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || localCfg.projectId || '').trim() ||
+    'unconfigured';
+  const firestoreDatabaseId =
+    (
+      process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID ||
+      process.env.FIREBASE_FIRESTORE_DATABASE_ID ||
+      localCfg.firestoreDatabaseId ||
+      ''
+    ).trim() || '(default)';
+  const authDomain =
+    (process.env.VITE_FIREBASE_AUTH_DOMAIN || process.env.FIREBASE_AUTH_DOMAIN || localCfg.authDomain || '').trim() ||
+    (projectId !== 'unconfigured' ? `${projectId}.firebaseapp.com` : '');
+  return { projectId, firestoreDatabaseId, authDomain };
+}
+
 app.post('/api/v1/firebase/sync-status', authenticateApiKey, (req, res) => {
+  const runtimeMeta = getServerFirebaseRuntimeMetadata();
   const {
-    projectId = 'gen-lang-client-0310681320',
-    firestoreDatabaseId = 'ai-studio-gitsurfacenative-a6673b36-a9a3-4ed1-b52e-1d3c6bf8ad06',
+    projectId = runtimeMeta.projectId,
+    firestoreDatabaseId = runtimeMeta.firestoreDatabaseId,
     region = 'europe-west2',
   } = req.body || {};
 
   res.json({
     protocol: 'nerve.firebase.persistence.v1',
-    status: 'PROVISIONED_AND_DEPLOYED',
+    status: projectId !== 'unconfigured' ? 'PROVISIONED_AND_DEPLOYED' : 'ENV_CONFIG_REQUIRED',
     projectId,
     firestoreDatabaseId,
     region,
@@ -1465,6 +1593,7 @@ app.post('/api/v1/auth/github-oauth', authenticateApiKey, (req, res) => {
     scopes = ['read:user'],
     syncFirestorePeers = true,
   } = req.body || {};
+  const { authDomain } = getServerFirebaseRuntimeMetadata();
 
   res.json({
     protocol: 'nerve.auth.github_oauth.v1',
@@ -1473,7 +1602,7 @@ app.post('/api/v1/auth/github-oauth', authenticateApiKey, (req, res) => {
     providerId,
     scopes,
     authMethod: 'signInWithPopup(auth, githubProvider)',
-    callbackHandlerUrl: 'https://gen-lang-client-0310681320.firebaseapp.com/__/auth/handler',
+    callbackHandlerUrl: authDomain ? `https://${authDomain}/__/auth/handler` : '',
     syncFirestorePeers: Boolean(syncFirestorePeers),
     timestamp: new Date().toISOString(),
   });
@@ -1485,6 +1614,7 @@ app.post('/api/v1/auth/google-oauth', authenticateApiKey, (req, res) => {
     scopes = ['https://www.googleapis.com/auth/userinfo.email', 'https://www.googleapis.com/auth/gmail.send'],
     syncFirestorePeers = true,
   } = req.body || {};
+  const { authDomain } = getServerFirebaseRuntimeMetadata();
 
   res.json({
     protocol: 'nerve.auth.google_oauth.v1',
@@ -1493,7 +1623,7 @@ app.post('/api/v1/auth/google-oauth', authenticateApiKey, (req, res) => {
     providerId,
     scopes,
     authMethod: 'signInWithPopup(auth, googleProvider) / signInWithGoogleForGmail()',
-    callbackHandlerUrl: 'https://gen-lang-client-0310681320.firebaseapp.com/__/auth/handler',
+    callbackHandlerUrl: authDomain ? `https://${authDomain}/__/auth/handler` : '',
     syncFirestorePeers: Boolean(syncFirestorePeers),
     timestamp: new Date().toISOString(),
   });
@@ -1930,15 +2060,17 @@ app.post('/api/v1/engine/call', authenticateApiKey, async (req, res) => {
         scopes: ['codespaces.multi_terminal', 'codespaces.split_terminal', 'codespaces.log_copy', 'codespaces.log_download_txt'],
       };
       break;
-    case 'firebase_firestore':
+    case 'firebase_firestore': {
+      const runtimeMeta = getServerFirebaseRuntimeMetadata();
       result = {
-        projectId: 'gen-lang-client-0310681320',
-        firestoreDatabaseId: 'ai-studio-gitsurfacenative-a6673b36-a9a3-4ed1-b52e-1d3c6bf8ad06',
+        projectId: runtimeMeta.projectId,
+        firestoreDatabaseId: runtimeMeta.firestoreDatabaseId,
         region: 'europe-west2',
         rulesDeployed: true,
         syncedCollections: ['users_public', 'github_peers'],
       };
       break;
+    }
     case 'peer_lifecycle':
       result = {
         operation: payload.operation || 'delete',

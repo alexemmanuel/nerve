@@ -203,8 +203,12 @@ const API_ENDPOINTS: EndpointSpec[] = [
     path: '/api/v1/firebase/sync-status',
     summary: 'Verify provisioned Firebase Auth and Firestore database (europe-west2) peer and workspace state synchronization.',
     defaultBody: {
-      projectId: 'gen-lang-client-0310681320',
-      firestoreDatabaseId: 'ai-studio-gitsurfacenative-a6673b36-a9a3-4ed1-b52e-1d3c6bf8ad06',
+      projectId:
+        ((import.meta.env as Record<string, string | undefined>).VITE_FIREBASE_PROJECT_ID || '').trim() ||
+        'your-firebase-project',
+      firestoreDatabaseId:
+        ((import.meta.env as Record<string, string | undefined>).VITE_FIREBASE_FIRESTORE_DATABASE_ID || '').trim() ||
+        '(default)',
       region: 'europe-west2',
     },
   },
@@ -537,22 +541,28 @@ export const ApiStudioView: React.FC<ApiStudioViewProps> = ({
   }, [externalApiKey]);
   const [generatedKeys, setGeneratedKeys] = useState<
     Array<{ keyId: string; name: string; environment: 'live' | 'test'; apiKey: string; createdAt: string }>
-  >([
-    {
-      keyId: 'key_live_default_01',
-      name: 'Default Live Production Key',
-      environment: 'live',
-      apiKey: DEFAULT_LIVE_API_KEY,
-      createdAt: 'Active',
-    },
-    {
-      keyId: 'key_test_default_01',
-      name: 'Default Test Sandbox Key',
-      environment: 'test',
-      apiKey: DEFAULT_TEST_API_KEY,
-      createdAt: 'Active',
-    },
-  ]);
+  >(() =>
+    [
+      externalApiKey || DEFAULT_LIVE_API_KEY
+        ? {
+            keyId: 'key_live_default_01',
+            name: 'Default Live Production Key',
+            environment: 'live' as const,
+            apiKey: externalApiKey || DEFAULT_LIVE_API_KEY,
+            createdAt: 'Active',
+          }
+        : null,
+      DEFAULT_TEST_API_KEY
+        ? {
+            keyId: 'key_test_default_01',
+            name: 'Default Test Sandbox Key',
+            environment: 'test' as const,
+            apiKey: DEFAULT_TEST_API_KEY,
+            createdAt: 'Active',
+          }
+        : null,
+    ].filter((k): k is { keyId: string; name: string; environment: 'live' | 'test'; apiKey: string; createdAt: string } => Boolean(k))
+  );
   const [isGeneratingKey, setIsGeneratingKey] = useState<boolean>(false);
 
   const [selectedEndpointId, setSelectedEndpointId] = useState<string>(API_ENDPOINTS[0].id);
