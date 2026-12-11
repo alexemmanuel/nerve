@@ -29,8 +29,16 @@ class RootErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState
   private handleReset = () => {
     try {
       sessionStorage.clear();
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('nerve_')) {
+          keysToRemove.push(key);
+        }
+      }
+      keysToRemove.forEach((key) => localStorage.removeItem(key));
     } catch {
-      // Ignore
+      // Ignore storage access errors
     }
     window.location.reload();
   };
@@ -65,6 +73,24 @@ class RootErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState
       );
     }
     return this.props.children;
+  }
+}
+
+// Clear any stale Service Workers / CacheStorage entries left over from earlier deployments
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  navigator.serviceWorker
+    .getRegistrations()
+    .then((registrations) => Promise.all(registrations.map((reg) => reg.unregister())))
+    .catch(() => {
+      // Ignore in restricted frames
+    });
+  if ('caches' in window) {
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+      .catch(() => {
+        // Ignore
+      });
   }
 }
 

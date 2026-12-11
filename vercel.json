@@ -7,6 +7,26 @@
       "maxDuration": 60
     }
   },
+  "headers": [
+    {
+      "source": "/((?!api(?:/|$)|assets(?:/|$)).*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, no-store, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/assets/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    }
+  ],
   "rewrites": [
     {
       "source": "/api",
@@ -17,7 +37,7 @@
       "destination": "/api/index.mjs?__nerve_path=$1"
     },
     {
-      "source": "/((?!api(?:/|$)).*)",
+      "source": "/((?!api(?:/|$)|assets(?:/|$)|socket\\.io(?:/|$)|.*\\.[^/]+$).*)",
       "destination": "/index.html"
     }
   ]

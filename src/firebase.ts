@@ -183,7 +183,7 @@ function requireFirebaseAuth(authInst?: Auth | null): Auth {
   const target = authInst || auth;
   if (!isFirebaseConfigured || !target) {
     throw new Error(
-      'Firebase is not configured for this deployment. Add VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, VITE_FIREBASE_PROJECT_ID, and VITE_FIREBASE_APP_ID to your Vercel environment variables.'
+      'Firebase is not configured for this deployment. Verify that firebase-applet-config.json contains valid apiKey, authDomain, projectId, and appId fields.'
     );
   }
   return target;

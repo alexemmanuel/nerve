@@ -483,6 +483,9 @@ export function useP2PEngine({
         }
       }
 
+      if (typeof RTCPeerConnection === 'undefined') {
+        throw new Error('WebRTC RTCPeerConnection is unavailable in this browser context.');
+      }
       const pc = new RTCPeerConnection(STUN_SERVERS);
       peerConnRef.current = pc;
 

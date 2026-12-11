@@ -41,14 +41,23 @@ export function base64ToUint8(base64: string): Uint8Array {
   return bytes;
 }
 
+function getWebCrypto(): Crypto {
+  const webCrypto = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (!webCrypto || !webCrypto.subtle) {
+    throw new Error('Web Crypto subtle API requires a secure browser context (HTTPS or localhost).');
+  }
+  return webCrypto;
+}
+
 /**
  * Deterministically derives a 16-byte salt from the room ID so peers in the same
  * room with the same passphrase derive the identical 256-bit AES-GCM key.
  */
 async function getDeterministicSalt(roomId: string): Promise<Uint8Array> {
+  const { subtle } = getWebCrypto();
   const encoder = new TextEncoder();
   const data = encoder.encode(`nerve-e2ee-salt-v1:${roomId.trim().toLowerCase()}`);
-  const hashBuffer = await window.crypto.subtle.digest('SHA-256', data);
+  const hashBuffer = await subtle.digest('SHA-256', data);
   return new Uint8Array(hashBuffer).slice(0, 16);
 }
 
@@ -60,11 +69,12 @@ export async function deriveRoomKey(
   passphrase: string,
   roomId: string
 ): Promise<DerivedKeyMaterial> {
+  const { subtle } = getWebCrypto();
   const encoder = new TextEncoder();
   const normalizedPassphrase = (passphrase || '').trim() || `room:${roomId || 'global-dev-room'}`;
   const salt = await getDeterministicSalt(roomId || 'global-dev-room');
 
-  const baseKey = await window.crypto.subtle.importKey(
+  const baseKey = await subtle.importKey(
     'raw',
     encoder.encode(normalizedPassphrase),
     { name: 'PBKDF2' },
@@ -72,7 +82,7 @@ export async function deriveRoomKey(
     ['deriveKey', 'deriveBits']
   );
 
-  const aesKey = await window.crypto.subtle.deriveKey(
+  const aesKey = await subtle.deriveKey(
     {
       name: 'PBKDF2',
       salt: salt as unknown as BufferSource,
@@ -85,8 +95,8 @@ export async function deriveRoomKey(
     ['encrypt', 'decrypt']
   );
 
-  const rawKeyBuffer = await window.crypto.subtle.exportKey('raw', aesKey);
-  const digestBuffer = await window.crypto.subtle.digest('SHA-256', rawKeyBuffer);
+  const rawKeyBuffer = await subtle.exportKey('raw', aesKey);
+  const digestBuffer = await subtle.digest('SHA-256', rawKeyBuffer);
   const digestArray = Array.from(new Uint8Array(digestBuffer).slice(0, 8));
   const fingerprint = digestArray.map((b) => b.toString(16).padStart(2, '0')).join(':').toUpperCase();
 
@@ -130,8 +140,9 @@ export async function encryptBinaryChunk(
   chunk: Uint8Array,
   saltBase64: string
 ): Promise<EncryptedEnvelope> {
-  const iv = window.crypto.getRandomValues(new Uint8Array(12));
-  const cipherBuffer = await window.crypto.subtle.encrypt(
+  const webCrypto = getWebCrypto();
+  const iv = webCrypto.getRandomValues(new Uint8Array(12));
+  const cipherBuffer = await webCrypto.subtle.encrypt(
     {
       name: 'AES-GCM',
       iv: iv as unknown as BufferSource,
@@ -157,10 +168,11 @@ export async function decryptBinaryChunk(
   key: CryptoKey,
   envelope: EncryptedEnvelope
 ): Promise<Uint8Array> {
+  const { subtle } = getWebCrypto();
   const iv = base64ToUint8(envelope.iv);
   const cipherBytes = base64ToUint8(envelope.ciphertext);
 
-  const plainBuffer = await window.crypto.subtle.decrypt(
+  const plainBuffer = await subtle.decrypt(
     {
       name: 'AES-GCM',
       iv: iv as unknown as BufferSource,

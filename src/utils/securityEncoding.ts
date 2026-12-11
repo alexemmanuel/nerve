@@ -162,12 +162,10 @@ export function formatAsEnvEntry(varName: string, secretValue: string, isExport 
 // Persistent API Key Hydration Manager
 // ============================================================================
 
-export const DEFAULT_LIVE_API_KEY = (
-  (import.meta.env as Record<string, string | undefined>).VITE_NERVE_LIVE_API_KEY || ''
-).trim();
-export const DEFAULT_TEST_API_KEY = (
-  (import.meta.env as Record<string, string | undefined>).VITE_NERVE_TEST_API_KEY || ''
-).trim();
+const viteEnv = ((import.meta as unknown as { env?: Record<string, string | undefined> })?.env) || {};
+
+export const DEFAULT_LIVE_API_KEY = (viteEnv.VITE_NERVE_LIVE_API_KEY || '').trim();
+export const DEFAULT_TEST_API_KEY = (viteEnv.VITE_NERVE_TEST_API_KEY || '').trim();
 export const LIVE_API_KEY_STORAGE_KEY = 'nerve_enc_live_api_key_v1';
 export const TEST_API_KEY_STORAGE_KEY = 'nerve_enc_test_api_key_v1';
 

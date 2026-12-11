@@ -97,12 +97,17 @@ export async function registerNerveServiceWorker(): Promise<ServiceWorkerRegistr
   }
 
   try {
+    const check = await fetch('/sw.js', { cache: 'no-store' });
+    const contentType = check.headers.get('content-type') || '';
+    if (!check.ok || !contentType.includes('javascript')) {
+      return null;
+    }
     const registration = await navigator.serviceWorker.register('/sw.js', {
       scope: '/',
     });
     return registration;
   } catch (err) {
-    // In restricted sandbox or if sw.js is blocked, fallback silently
+    // In restricted sandbox or if sw.js is absent/blocked, fallback silently
     console.warn('[Nerve SW] Service Worker registration skipped/failed:', err);
     return null;
   }

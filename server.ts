@@ -287,12 +287,31 @@ const ALL_NERVE_ECOSYSTEM_SCOPES: string[] = [
 const NERVE_CONTACT_EMAIL = 'nervep2p@gmail.com';
 
 // Security & Cryptographic Salts configured from environment variables (Server-side only)
+function deriveFallbackServerSalt(purpose: string): string {
+  const seedParts = [
+    purpose,
+    process.env.VERCEL_PROJECT_ID || '',
+    process.env.VERCEL_ORG_ID || '',
+    process.env.GEMINI_API_KEY || '',
+    process.env.APP_URL || '',
+    firebaseAppletConfig.projectId || '',
+    firebaseAppletConfig.appId || '',
+    firebaseAppletConfig.apiKey || '',
+  ]
+    .map((v) => String(v).trim())
+    .filter(Boolean);
+  if (seedParts.length <= 1) {
+    return crypto.randomBytes(32).toString('hex');
+  }
+  return crypto.createHash('sha256').update(seedParts.join('::')).digest('hex');
+}
+
 const API_KEY_SECRET_SALT =
   (process.env.API_KEY_SECRET_SALT || process.env.AUTH_SECRET_SALT || '').trim() ||
-  crypto.randomBytes(32).toString('hex');
+  deriveFallbackServerSalt('nerve-api-key-signing-v1');
 const AUTH_PASSWORD_SALT =
   (process.env.AUTH_PASSWORD_SALT || process.env.AUTH_SECRET_SALT || '').trim() ||
-  crypto.randomBytes(32).toString('hex');
+  deriveFallbackServerSalt('nerve-auth-password-v1');
 
 function signWorkspaceApiKey(mode: 'live' | 'test'): string {
   const nonce = crypto.randomBytes(12).toString('hex');
