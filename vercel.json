@@ -9,7 +9,7 @@
   },
   "headers": [
     {
-      "source": "/((?!api(?:/|$)|assets(?:/|$)).*)",
+      "source": "/((?!api/|assets/).*)",
       "headers": [
         {
           "key": "Cache-Control",
@@ -37,7 +37,7 @@
       "destination": "/api/index.mjs?__nerve_path=$1"
     },
     {
-      "source": "/((?!api(?:/|$)|assets(?:/|$)|socket\\.io(?:/|$)|.*\\.[^/]+$).*)",
+      "source": "/((?!api/|api$|assets/|socket\\.io/|sw\\.js$|favicon\\.ico$|robots\\.txt$).*)",
       "destination": "/index.html"
     }
   ]
