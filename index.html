@@ -12,10 +12,75 @@
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23020617'/%3E%3Cpath d='M18 46V18h6l16 19V18h6v28h-6L24 27v19h-6z' fill='%233b82f6'/%3E%3C/svg%3E" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
+    <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" onload="this.onload=null;this.rel='stylesheet'" />
+    <noscript>
+      <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
+    </noscript>
+    <script>
+      (function () {
+        try {
+          var savedTheme = localStorage.getItem('nerve_theme');
+          var root = document.documentElement;
+          if (savedTheme === 'light') {
+            root.classList.remove('dark');
+            root.style.backgroundColor = '#ffffff';
+          } else {
+            root.classList.add('dark');
+            root.style.backgroundColor = '#0d1117';
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 antialiased selection:bg-blue-500/30 selection:text-blue-700 dark:selection:text-blue-200">
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+  <body class="bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] antialiased selection:bg-blue-500/30 selection:text-blue-700 dark:selection:text-blue-200">
+    <div id="root">
+      <div id="nerve-boot-shell" style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;text-align:center;">
+        <div style="width:40px;height:40px;border-radius:10px;border:1px solid #30363d;background:#161b22;display:flex;align-items:center;justify-content:center;margin-bottom:14px;">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="16 18 22 12 16 6"></polyline>
+            <polyline points="8 6 2 12 8 18"></polyline>
+          </svg>
+        </div>
+        <div style="font-size:15px;font-weight:700;letter-spacing:-0.01em;margin-bottom:6px;">Nerve</div>
+        <div id="nerve-boot-status" style="font-size:12px;color:#8b949e;max-width:300px;line-height:1.5;">Loading workspace...</div>
+        <button id="nerve-boot-reload" type="button" onclick="window.location.reload()" style="display:none;margin-top:16px;padding:8px 16px;border-radius:8px;border:none;background:#2563eb;color:#ffffff;font-size:12px;font-weight:600;cursor:pointer;">Reload App</button>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var shell = document.getElementById('nerve-boot-shell');
+        try {
+          if (shell && !document.documentElement.classList.contains('dark')) {
+            shell.style.background = '#ffffff';
+            shell.style.color = '#1f2328';
+          }
+        } catch (e) {}
+        function showRecovery(msg) {
+          if (window.__NERVE_MOUNTED__) return;
+          var statusEl = document.getElementById('nerve-boot-status');
+          var reloadBtn = document.getElementById('nerve-boot-reload');
+          if (statusEl && msg) statusEl.textContent = msg;
+          if (reloadBtn) reloadBtn.style.display = 'inline-block';
+        }
+        window.__nerveBootError = showRecovery;
+        window.addEventListener('error', function (ev) {
+          if (!window.__NERVE_MOUNTED__) {
+            showRecovery((ev && ev.message) || 'Unable to start workspace.');
+          }
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (!window.__NERVE_MOUNTED__) {
+            var reason = ev && ev.reason;
+            showRecovery((reason && reason.message) || 'Network or runtime error while loading.');
+          }
+        });
+        window.__nerveBootTimer = setTimeout(function () {
+          if (!window.__NERVE_MOUNTED__) {
+            showRecovery('Taking longer than expected on this connection.');
+          }
+        }, 12000);
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx" onerror="window.__nerveBootError && window.__nerveBootError('Failed to download workspace bundle. Check connection and reload.')"></script>
   </body>
 </html>

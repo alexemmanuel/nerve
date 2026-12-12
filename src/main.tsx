@@ -94,8 +94,21 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   }
 }
 
-createRoot(document.getElementById('root')!).render(
-  <RootErrorBoundary>
-    <App />
-  </RootErrorBoundary>
-);
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  createRoot(rootEl).render(
+    <RootErrorBoundary>
+      <App />
+    </RootErrorBoundary>
+  );
+  if (typeof window !== 'undefined') {
+    const win = window as Window & {
+      __NERVE_MOUNTED__?: boolean;
+      __nerveBootTimer?: ReturnType<typeof setTimeout>;
+    };
+    win.__NERVE_MOUNTED__ = true;
+    if (win.__nerveBootTimer) {
+      clearTimeout(win.__nerveBootTimer);
+    }
+  }
+}

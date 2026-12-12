@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ShieldAlert,
@@ -80,11 +80,21 @@ import {
   getIncidentCategoryLabel,
   getIncidentTargetLabel,
 } from './data/incidentReports';
-import { IncidentWorkflowView } from './components/IncidentWorkflowView';
-import { Integration } from './components/Integration';
-import { LegalDocumentView } from './components/LegalDocumentView';
-import { ConnectedEmailUsersModal } from './components/ConnectedEmailUsersModal';
-import { UserProfileModal } from './components/UserProfileModal';
+const IncidentWorkflowView = lazy(() =>
+  import('./components/IncidentWorkflowView').then((m) => ({ default: m.IncidentWorkflowView }))
+);
+const Integration = lazy(() =>
+  import('./components/Integration').then((m) => ({ default: m.Integration }))
+);
+const LegalDocumentView = lazy(() =>
+  import('./components/LegalDocumentView').then((m) => ({ default: m.LegalDocumentView }))
+);
+const ConnectedEmailUsersModal = lazy(() =>
+  import('./components/ConnectedEmailUsersModal').then((m) => ({ default: m.ConnectedEmailUsersModal }))
+);
+const UserProfileModal = lazy(() =>
+  import('./components/UserProfileModal').then((m) => ({ default: m.UserProfileModal }))
+);
 import { EditableCodeBlock, MessageContentWithEditableCode } from './components/EditableCodeBlock';
 import { ChamberedWorkflowViewport } from './components/ChamberedWorkflowViewport';
 import { useP2PEngine, SignalingTransportMode } from './hooks/useP2PEngine';
@@ -6414,7 +6424,14 @@ export default function App() {
       ===================================================================== */}
       {activeTab === 'integration' && (
         <main className="flex-1 flex flex-col">
-          <Integration
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center p-8 text-xs font-mono text-[#656d76] dark:text-[#8b949e]">
+                Loading Integration Console...
+              </div>
+            }
+          >
+            <Integration
             keyEnvironment={keyEnvironment}
             onChangeEnvironment={setKeyEnvironment}
             liveApiKey={liveApiKey}
@@ -6449,12 +6466,20 @@ export default function App() {
             onSyncTerminalExecution={handleSyncIntegrationExecution}
             isDark={isDark}
           />
+          </Suspense>
         </main>
       )}
 
       {activeTab === 'incidents' && (
         <main className="flex-1 flex flex-col">
-          <IncidentWorkflowView
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center p-8 text-xs font-mono text-[#656d76] dark:text-[#8b949e]">
+                Loading Incidents Workbench...
+              </div>
+            }
+          >
+            <IncidentWorkflowView
             reports={incidentReports}
             selectedTicketId={selectedIncidentTicketId}
             onSelectTicket={(ticketId) => setSelectedIncidentTicketId(ticketId)}
@@ -6528,23 +6553,40 @@ export default function App() {
             onBackToMessenger={() => setActiveTab('workspace')}
             isDark={isDark}
           />
+          </Suspense>
         </main>
       )}
 
       {activeTab === 'privacy' && (
-        <LegalDocumentView
-          page="privacy"
-          onSwitchPage={(next) => setActiveTab(next)}
-          onBackToWorkspace={() => setActiveTab('workspace')}
-        />
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center p-8 text-xs font-mono text-[#656d76] dark:text-[#8b949e]">
+              Loading Privacy Policy...
+            </div>
+          }
+        >
+          <LegalDocumentView
+            page="privacy"
+            onSwitchPage={(next) => setActiveTab(next)}
+            onBackToWorkspace={() => setActiveTab('workspace')}
+          />
+        </Suspense>
       )}
 
       {activeTab === 'terms' && (
-        <LegalDocumentView
-          page="terms"
-          onSwitchPage={(next) => setActiveTab(next)}
-          onBackToWorkspace={() => setActiveTab('workspace')}
-        />
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center p-8 text-xs font-mono text-[#656d76] dark:text-[#8b949e]">
+              Loading Terms &amp; Conditions...
+            </div>
+          }
+        >
+          <LegalDocumentView
+            page="terms"
+            onSwitchPage={(next) => setActiveTab(next)}
+            onBackToWorkspace={() => setActiveTab('workspace')}
+          />
+        </Suspense>
       )}
 
       {activeTab === 'workspace' && (
@@ -12509,26 +12551,34 @@ export default function App() {
       )}
 
       {/* Modal: @users connected to signed-in email */}
-      <ConnectedEmailUsersModal
-        isOpen={showConnectedUsersModal}
-        email={connectedUsersLookupEmail || activeSignedInEmail}
-        currentUser={currentUser}
-        selectedPeerHandle={selectedPeerHandle}
-        onClose={() => setShowConnectedUsersModal(false)}
-        onSelectUser={handleSelectConnectedUser}
-        onConnectGitHub={handleGitHubOAuthSignIn}
-      />
+      {showConnectedUsersModal && (
+        <Suspense fallback={null}>
+          <ConnectedEmailUsersModal
+            isOpen={showConnectedUsersModal}
+            email={connectedUsersLookupEmail || activeSignedInEmail}
+            currentUser={currentUser}
+            selectedPeerHandle={selectedPeerHandle}
+            onClose={() => setShowConnectedUsersModal(false)}
+            onSelectUser={handleSelectConnectedUser}
+            onConnectGitHub={handleGitHubOAuthSignIn}
+          />
+        </Suspense>
+      )}
 
       {/* Modal: GitHub-Style User Profile Setup (Avatar, Pull from GitHub, Manual Edit, Logout) */}
-      <UserProfileModal
-        isOpen={showProfileModal && isAuthenticated}
-        onClose={() => setShowProfileModal(false)}
-        profile={effectiveUserProfile}
-        email={activeSignedInEmail}
-        currentUser={currentUser}
-        onSaveProfile={handleSaveUserProfile}
-        onLogout={handleSignOutAll}
-      />
+      {showProfileModal && isAuthenticated && (
+        <Suspense fallback={null}>
+          <UserProfileModal
+            isOpen={showProfileModal && isAuthenticated}
+            onClose={() => setShowProfileModal(false)}
+            profile={effectiveUserProfile}
+            email={activeSignedInEmail}
+            currentUser={currentUser}
+            onSaveProfile={handleSaveUserProfile}
+            onLogout={handleSignOutAll}
+          />
+        </Suspense>
+      )}
 
       {/* Quiet Legal Site Footer */}
       <footer className="mt-auto border-t border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] px-4 sm:px-6 py-3.5 text-xs text-[#656d76] dark:text-[#8b949e] flex flex-wrap items-center justify-between gap-3">
