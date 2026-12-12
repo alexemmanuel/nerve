@@ -10,18 +10,11 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23020617'/%3E%3Cpath d='M18 46V18h6l16 19V18h6v28h-6L24 27v19h-6z' fill='%233b82f6'/%3E%3C/svg%3E" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" onload="this.onload=null;this.rel='stylesheet'" />
-    <noscript>
-      <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
-    </noscript>
     <script>
       (function () {
+        var root = document.documentElement;
         try {
-          var savedTheme = localStorage.getItem('nerve_theme');
-          var root = document.documentElement;
-          if (savedTheme === 'light') {
+          if (localStorage.getItem('nerve_theme') === 'light') {
             root.classList.remove('dark');
             root.style.backgroundColor = '#ffffff';
           } else {
@@ -29,8 +22,103 @@
             root.style.backgroundColor = '#0d1117';
           }
         } catch (e) {}
+
+        window.__NERVE_MOUNTED__ = false;
+        window.__nerveBootPendingError = '';
+
+        function renderBootFailure(msg) {
+          if (window.__NERVE_MOUNTED__) return;
+          var cleanMsg = msg || 'Unable to start workspace.';
+          window.__nerveBootPendingError = cleanMsg;
+          var statusEl = document.getElementById('nerve-boot-status');
+          var reloadBtn = document.getElementById('nerve-boot-reload');
+          if (statusEl) statusEl.textContent = cleanMsg;
+          if (reloadBtn) reloadBtn.style.display = 'inline-block';
+        }
+
+        window.__nerveBootError = renderBootFailure;
+
+        window.__nerveHardReload = function () {
+          var reloadNow = function () {
+            try {
+              var u = new URL(window.location.href);
+              u.searchParams.set('_r', String(Date.now()));
+              window.location.replace(u.toString());
+            } catch (e) {
+              window.location.reload();
+            }
+          };
+          var tasks = [];
+          try {
+            if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+              tasks.push(
+                navigator.serviceWorker
+                  .getRegistrations()
+                  .then(function (regs) {
+                    return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                  })
+                  .catch(function () {})
+              );
+            }
+            if ('caches' in window && caches.keys) {
+              tasks.push(
+                caches
+                  .keys()
+                  .then(function (keys) {
+                    return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+                  })
+                  .catch(function () {})
+              );
+            }
+          } catch (e) {}
+          if (tasks.length > 0 && typeof Promise !== 'undefined') {
+            Promise.race([
+              Promise.all(tasks),
+              new Promise(function (resolve) { setTimeout(resolve, 1500); }),
+            ]).then(reloadNow, reloadNow);
+          } else {
+            reloadNow();
+          }
+        };
+
+        window.addEventListener(
+          'error',
+          function (ev) {
+            if (window.__NERVE_MOUNTED__) return;
+            var target = ev && ev.target;
+            if (target && target !== window && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
+              var resUrl = target.src || target.href || '';
+              if (resUrl && resUrl.indexOf(window.location.origin) === 0) {
+                var shortPath = resUrl.slice(window.location.origin.length);
+                renderBootFailure('Failed to load ' + shortPath + '. Tap below to clear cache and reload.');
+              }
+              return;
+            }
+            renderBootFailure((ev && ev.message) || 'Unable to start workspace.');
+          },
+          true
+        );
+
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (window.__NERVE_MOUNTED__) return;
+          var reason = ev && ev.reason;
+          renderBootFailure((reason && reason.message) || 'Network or runtime error while loading.');
+        });
+
+        window.__nerveBootTimer = setTimeout(function () {
+          if (!window.__NERVE_MOUNTED__) {
+            var hint =
+              typeof navigator !== 'undefined' && navigator.onLine === false
+                ? 'You appear to be offline. Reconnect and reload.'
+                : 'Taking longer than expected on this connection. Tap below to clear cache and reload.';
+            renderBootFailure(hint);
+          }
+        }, 10000);
       })();
     </script>
+    <noscript>
+      <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
+    </noscript>
   </head>
   <body class="bg-white dark:bg-[#0d1117] text-[#1f2328] dark:text-[#e6edf3] antialiased selection:bg-blue-500/30 selection:text-blue-700 dark:selection:text-blue-200">
     <div id="root">
@@ -42,8 +130,8 @@
           </svg>
         </div>
         <div style="font-size:15px;font-weight:700;letter-spacing:-0.01em;margin-bottom:6px;">Nerve</div>
-        <div id="nerve-boot-status" style="font-size:12px;color:#8b949e;max-width:300px;line-height:1.5;">Loading workspace...</div>
-        <button id="nerve-boot-reload" type="button" onclick="window.location.reload()" style="display:none;margin-top:16px;padding:8px 16px;border-radius:8px;border:none;background:#2563eb;color:#ffffff;font-size:12px;font-weight:600;cursor:pointer;">Reload App</button>
+        <div id="nerve-boot-status" style="font-size:12px;color:#8b949e;max-width:320px;line-height:1.5;">Loading workspace...</div>
+        <button id="nerve-boot-reload" type="button" onclick="window.__nerveHardReload ? window.__nerveHardReload() : window.location.reload()" style="display:none;margin-top:16px;padding:8px 16px;border-radius:8px;border:none;background:#2563eb;color:#ffffff;font-size:12px;font-weight:600;cursor:pointer;">Clear Cache &amp; Reload</button>
       </div>
     </div>
     <script>
@@ -55,32 +143,19 @@
             shell.style.color = '#1f2328';
           }
         } catch (e) {}
-        function showRecovery(msg) {
-          if (window.__NERVE_MOUNTED__) return;
-          var statusEl = document.getElementById('nerve-boot-status');
-          var reloadBtn = document.getElementById('nerve-boot-reload');
-          if (statusEl && msg) statusEl.textContent = msg;
-          if (reloadBtn) reloadBtn.style.display = 'inline-block';
+        if (window.__nerveBootPendingError && window.__nerveBootError) {
+          window.__nerveBootError(window.__nerveBootPendingError);
         }
-        window.__nerveBootError = showRecovery;
-        window.addEventListener('error', function (ev) {
-          if (!window.__NERVE_MOUNTED__) {
-            showRecovery((ev && ev.message) || 'Unable to start workspace.');
-          }
+        window.addEventListener('load', function () {
+          setTimeout(function () {
+            var link = document.createElement('link');
+            link.rel = 'stylesheet';
+            link.href = 'https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap';
+            document.head.appendChild(link);
+          }, 0);
         });
-        window.addEventListener('unhandledrejection', function (ev) {
-          if (!window.__NERVE_MOUNTED__) {
-            var reason = ev && ev.reason;
-            showRecovery((reason && reason.message) || 'Network or runtime error while loading.');
-          }
-        });
-        window.__nerveBootTimer = setTimeout(function () {
-          if (!window.__NERVE_MOUNTED__) {
-            showRecovery('Taking longer than expected on this connection.');
-          }
-        }, 12000);
       })();
     </script>
-    <script type="module" src="/src/main.tsx" onerror="window.__nerveBootError && window.__nerveBootError('Failed to download workspace bundle. Check connection and reload.')"></script>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

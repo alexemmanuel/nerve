@@ -418,7 +418,7 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-// Validate connection to Firestore on boot
+// Validate connection to Firestore only when config is missing/placeholder
 async function testConnection() {
   if (!isFirebaseConfigured || !db) return;
   try {
@@ -433,7 +433,11 @@ async function testConnection() {
     }
   }
 }
-if (isFirebaseConfigured && db) {
+if (
+  isFirebaseConfigured &&
+  db &&
+  (!resolvedFirebaseConfig.projectId || resolvedFirebaseConfig.projectId === 'remixed-project-id')
+) {
   testConnection();
 }
 
